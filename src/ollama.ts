@@ -17,6 +17,7 @@ export type OllamaTool = {
 };
 
 export type OllamaChunk = {
+  error?: string;
   message?: {
     role?: string;
     content?: string;
@@ -36,6 +37,7 @@ export type OllamaResponse = {
     tool_calls?: OllamaToolCall[];
   };
   done: boolean;
+  done_reason?: string;
   prompt_eval_count?: number;
 };
 
@@ -183,6 +185,7 @@ export class OllamaClient {
       res = await fetch(`${this.baseUrl}/api/show`, {
         method: "POST",
         headers: this.headers(),
+        signal: AbortSignal.timeout(10000),
         body: JSON.stringify({model: target})
       });
     } catch (err) {
@@ -216,7 +219,8 @@ export class OllamaClient {
     let res: Response;
     try {
       res = await fetch(`${this.baseUrl}/api/tags`, {
-        headers: this.headers()
+        headers: this.headers(),
+        signal: AbortSignal.timeout(10000)
       });
     } catch (err) {
       this.recordFailure(err);
@@ -257,6 +261,8 @@ export class OllamaClient {
   }
 
   async summarize(messages: OllamaMessage[], signal?: AbortSignal): Promise<string> {
+    const timeout = AbortSignal.timeout(180000);
+    signal = signal ? AbortSignal.any([signal, timeout]) : timeout;
     let res: Response;
     try {
       res = await fetch(`${this.baseUrl}/api/chat`, {
@@ -295,32 +301,29 @@ export class OllamaClient {
     let buffer = "";
     let content = "";
     let thinking = "";
-    let toolCalls: OllamaToolCall[] = [];
+    let complete = false;
+    let reason: string | undefined;
+    const toolCalls: OllamaToolCall[] = [];
     let promptEvalCount: number | undefined;
 
     const processLine = async (line: string): Promise<void> => {
       const trimmed = line.trim();
       if (!trimmed) return;
-      let chunk: OllamaChunk;
-      try {
-        chunk = JSON.parse(trimmed);
-      } catch {
-        return;
-      }
+      const chunk: OllamaChunk = JSON.parse(trimmed);
+      if (chunk.error) throw new Error(chunk.error);
+      complete = chunk.done === true;
+      reason = chunk.done_reason ?? reason;
       if (chunk.message?.content) content += chunk.message.content;
       if (chunk.message?.thinking) thinking += chunk.message.thinking;
-      if (chunk.message?.tool_calls?.length) {
-        const incoming = chunk.message.tool_calls;
-        const merged = [...toolCalls];
-        for (const tc of incoming) {
-          const idx = merged.findIndex(m => m.function.name === tc.function.name);
-          if (idx >= 0) {
-            merged[idx] = tc;
-          } else {
-            merged.push(tc);
-          }
+      const incoming = chunk.message?.tool_calls ?? [];
+      for (const call of incoming) {
+        const previous = toolCalls.at(-1);
+        // Some servers send an empty placeholder before the arguments.
+        if (incoming.length === 1 && previous?.function.name === call.function.name &&
+            !Object.keys(previous.function.arguments).length && Object.keys(call.function.arguments).length) {
+          toolCalls.pop();
         }
-        toolCalls = merged;
+        toolCalls.push(call);
       }
       if (typeof chunk.prompt_eval_count === "number") promptEvalCount = chunk.prompt_eval_count;
       if (onChunk) {
@@ -332,23 +335,23 @@ export class OllamaClient {
       }
     };
 
-    while (true) {
-      if (signal?.aborted) {
-        await reader.cancel().catch(() => undefined);
-        const err = new Error("Aborted");
-        err.name = "AbortError";
-        throw err;
+    try {
+      while (!complete) {
+        signal?.throwIfAborted();
+        const {done, value} = await reader.read();
+        buffer += decoder.decode(value, {stream: !done});
+        const lines = buffer.split("\n");
+        buffer = done ? "" : lines.pop()!;
+        for (const line of lines) {
+          await processLine(line);
+          if (complete) break;
+        }
+        if (done) break;
       }
-      const {done, value} = await reader.read();
-      if (done) break;
-      buffer += decoder.decode(value, {stream: true});
-      let nl = buffer.indexOf("\n");
-      while (nl !== -1) {
-        const line = buffer.slice(0, nl);
-        buffer = buffer.slice(nl + 1);
-        await processLine(line);
-        nl = buffer.indexOf("\n");
-      }
+      signal?.throwIfAborted();
+      if (!complete) throw new Error("Incomplete Ollama stream");
+    } finally {
+      void reader.cancel().catch(() => undefined);
     }
 
     return {
@@ -359,6 +362,7 @@ export class OllamaClient {
         tool_calls: toolCalls.length ? toolCalls : undefined
       },
       done: true,
+      done_reason: reason,
       prompt_eval_count: promptEvalCount
     };
   }
@@ -369,6 +373,21 @@ export class OllamaClient {
     onChunk?: (chunk: OllamaChunk) => void | Promise<void>,
     signal?: AbortSignal
   ): Promise<OllamaResponse> {
+    const idle = new AbortController();
+    const timer = setTimeout(() => idle.abort(new Error("Ollama idle timeout")), 180000);
+    const combined = signal ? AbortSignal.any([signal, idle.signal]) : idle.signal;
+    try {
+      return await this.chatOnce(messages, tools, chunk => {
+        timer.refresh();
+        return onChunk?.(chunk);
+      }, combined);
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  private async chatOnce(messages: OllamaMessage[], tools: OllamaTool[],
+      onChunk: (chunk: OllamaChunk) => void | Promise<void>, signal: AbortSignal): Promise<OllamaResponse> {
     let res = await this.postChat(messages, tools, this.thinking, signal);
     if (!res.ok) {
       const body = await res.text();

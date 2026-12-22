@@ -3,8 +3,8 @@ import * as acp from "@agentclientprotocol/sdk";
 import {ndJsonStream} from "@agentclientprotocol/sdk";
 import {OllamaClient, type OllamaMessage, type OllamaTool, type OllamaResponse, type OllamaChunk} from "./ollama.js";
 import {randomUUID} from "node:crypto";
-import {readFileSync, writeFileSync, existsSync, mkdirSync, appendFileSync, readdirSync, statSync} from "node:fs";
-import {join, relative, isAbsolute, resolve} from "node:path";
+import {lstatSync, readFileSync, writeFileSync, existsSync, mkdirSync, appendFileSync, readdirSync, statSync} from "node:fs";
+import {dirname, sep, join, relative, isAbsolute, resolve} from "node:path";
 import {homedir} from "node:os";
 import {fileURLToPath} from "node:url";
 import {Readable, Writable} from "node:stream";
@@ -85,10 +85,11 @@ const DEFAULT_URL = "http://127.0.0.1:11434";
 const ADD_URL_OPTION = "__acp_add_url__";
 
 const CONTEXT_COMPRESSION_THRESHOLD = 0.8;
-const MIN_MESSAGES_BEFORE_COMPRESS = 12;
+const MIN_MESSAGES_BEFORE_COMPRESS = 5;
 const KEEP_RECENT_MESSAGES = 8;
 
 let supportsElicitationForm = false;
+let fileCapabilities: acp.FileSystemCapabilities | undefined;
 let clientName = "unknown";
 
 function normalizeUrl(raw: string): string {
@@ -239,7 +240,7 @@ export function estimateMessagesTokens(messages: OllamaMessage[]): number {
 
 export function shouldCompressMessages(messages: OllamaMessage[], numCtx: number, lastPromptTokens?: number): boolean {
     if (messages.length < MIN_MESSAGES_BEFORE_COMPRESS) return false;
-    const tokens = lastPromptTokens ?? estimateMessagesTokens(messages);
+    const tokens = Math.max(lastPromptTokens ?? 0, estimateMessagesTokens(messages));
     return tokens > Math.floor(numCtx * CONTEXT_COMPRESSION_THRESHOLD);
 }
 
@@ -307,11 +308,17 @@ async function summarizeMessages(msgs: OllamaMessage[], signal?: AbortSignal): P
 }
 
 async function compressContext(session: Session, signal?: AbortSignal): Promise<boolean> {
-    const cut = Math.max(1, session.messages.length - KEEP_RECENT_MESSAGES);
+    const messages = session.messages;
+    let cut = Math.max(1, messages.length - KEEP_RECENT_MESSAGES);
+    // Leave space for the summary and the next generation. Keep each
+    // assistant tool request together with all of its results.
+    const budget = ollama.getNumCtx() * 0.5;
+    while (cut < messages.length - 1 && estimateMessagesTokens(messages.slice(cut)) > budget) cut++;
+    while (cut > 1 && messages[cut]?.role === "tool") cut--;
     if (cut <= 1) return false;
     const older = session.messages.slice(1, cut);
     const summary = await summarizeMessages(older, signal);
-    session.messages = compressMessages(session.messages, summary, KEEP_RECENT_MESSAGES);
+    session.messages = compressMessages(session.messages, summary, messages.length - cut);
     session.lastPromptTokens = undefined;
     log("context compressed", session.id, "messages:", older.length, "->", 1, "summary tokens ~", estimateMessagesTokens([{role: "system", content: summary || ""}]));
     return summary.trim().length > 0;
@@ -421,7 +428,6 @@ type Session = {
     abort?: AbortController;
     client?: acp.AgentContext;
     lastPromptTokens?: number;
-    compactedTurn?: boolean;
     progressHeartbeat?: ReturnType<typeof setInterval>;
     permissionMode: {edit: "prompt" | "allow" | "deny"; execute: "prompt" | "allow" | "deny"};
 };
@@ -469,10 +475,10 @@ async function probeAndBroadcast(client: acp.AgentContext, sessionId: string): P
     await emitConfigUpdate(client, sessionId);
 }
 
-function localExec(command: string, args: string[], cwd: string): Promise<string> {
+function localExec(command: string, args: string[], cwd: string, signal?: AbortSignal): Promise<string> {
     return new Promise((resolve) => {
         const timeoutMs = 120_000;
-        const child = execFile(command, args, {cwd, timeout: timeoutMs, maxBuffer: 5 * 1024 * 1024}, (error, stdout, stderr) => {
+        const child = execFile(command, args, {cwd, signal, timeout: timeoutMs, maxBuffer: 5 * 1024 * 1024}, (error, stdout, stderr) => {
             const exitCode = error ? (error.code ?? 1) : 0;
             const parts: string[] = [];
             if (stdout) parts.push(String(stdout));
@@ -729,6 +735,78 @@ async function promptForUrl(client: acp.AgentContext, sessionId: string): Promis
     }
 }
 
+async function bounded<T>(request: Promise<T>, signal?: AbortSignal, ms = 120000): Promise<T> {
+    let timer: NodeJS.Timeout | undefined;
+    let cancel: () => void;
+    const deadline = new Promise<never>((_, reject) => {
+        cancel = () => reject(signal?.reason);
+        if (signal?.aborted) return cancel();
+        signal?.addEventListener("abort", cancel, {once: true});
+        timer = setTimeout(() => reject(new Error("IDE request timed out")), ms);
+    });
+    try {
+        return await Promise.race([request, deadline]);
+    } finally {
+        clearTimeout(timer);
+        signal?.removeEventListener("abort", cancel!);
+    }
+}
+
+// Only use disk when the IDE explicitly lacks the operation. An ambiguous
+// failure (including a timeout) may mean the IDE already applied a write.
+async function fileOperation<T>(session: Session, path: string, method: "readTextFile" | "writeTextFile", request: () => Promise<T>, local: () => T): Promise<T> {
+    const signal = session.abort?.signal;
+    signal?.throwIfAborted();
+    if (fileCapabilities === undefined || fileCapabilities[method]) {
+        try {
+            return await bounded(request(), signal);
+        } catch (error) {
+            signal?.throwIfAborted();
+            const unavailable = error instanceof Error && (
+                ("code" in error && error.code === -32601) ||
+                /Must be implemented by client when advertising fs\.|^Method not found$/i.test(error.message)
+            );
+            if (!unavailable) throw error;
+        }
+    }
+    const rel = relative(session.cwd, path);
+    if (!rel || rel === ".." || rel.startsWith(".." + sep) || isAbsolute(rel)) {
+        throw new Error("Local file access requires a path inside the workspace");
+    }
+    let current = session.cwd;
+    for (const part of rel.split(sep)) {
+        current = join(current, part);
+        const stat = lstatSync(current, {throwIfNoEntry: false});
+        if (stat?.isSymbolicLink() || (stat && !stat.isDirectory() && !stat.isFile())) {
+            throw new Error("Local file access cannot follow symlinks or open special files");
+        }
+    }
+    return local();
+}
+
+export function readWorkspaceFile(session: Session, client: acp.AgentContext, path: string, line?: number, limit?: number) {
+    return fileOperation(session, path, "readTextFile", () => client.request(acp.methods.client.fs.readTextFile, {
+        sessionId: session.id, path, line, limit
+    }), () => {
+        const content = readFileSync(path, "utf8");
+        const start = Math.max(0, (line ?? 1) - 1);
+        return {content: content.split("\n").slice(start, limit == null ? undefined : start + limit).join("\n")};
+    });
+}
+
+export function writeWorkspaceFile(session: Session, client: acp.AgentContext, path: string, content: string, original?: string) {
+    return fileOperation(session, path, "writeTextFile", () => client.request(acp.methods.client.fs.writeTextFile, {
+        sessionId: session.id, path, content
+    }), () => {
+        if (original !== undefined && readFileSync(path, "utf8") !== original) {
+            throw new Error("Saved file differs from the text read for this edit. Reread the file before retrying.");
+        }
+        mkdirSync(dirname(path), {recursive: true});
+        writeFileSync(path, content);
+        return {};
+    });
+}
+
 async function requestPermission(
     client: acp.AgentContext,
     sessionId: string,
@@ -736,7 +814,7 @@ async function requestPermission(
     kind: "edit" | "execute",
     location?: string
 ): Promise<{allowed: boolean; remember: "allow" | "deny" | undefined}> {
-    const result = await client.request(acp.methods.client.session.requestPermission, {
+    const result = await bounded(client.request(acp.methods.client.session.requestPermission, {
         sessionId,
         toolCall: {
             toolCallId: randomUUID(),
@@ -751,7 +829,7 @@ async function requestPermission(
             {optionId: "reject_once", kind: "reject_once", name: "Reject"},
             {optionId: "reject_always", kind: "reject_always", name: "Reject always"}
         ]
-    });
+    }), sessions.get(sessionId)?.abort?.signal, 300000);
     if (result.outcome.outcome === "cancelled") return {allowed: false, remember: undefined};
     switch (result.outcome.optionId) {
         case "allow_always":
@@ -772,7 +850,23 @@ function permissionCheck(session: Session, kind: "edit" | "execute"): "allowed" 
     return "ask";
 }
 
-async function executeTool(
+function workspacePath(cwd: string, value: unknown): string {
+    if (typeof value !== "string" || !value.trim() || value.includes("\0")) throw new Error("Expected a non-empty file path");
+    if (/^file:/i.test(value)) return fileURLToPath(value);
+    if (/^[a-z]+:\/\//i.test(value)) throw new Error("Expected a local file path or file URL");
+    return resolve(cwd, value);
+}
+
+function editMiss(path: string, content: string, oldString: string): string {
+    const lines = content.split("\n");
+    const anchor = oldString.split("\n").map(line => line.trim()).sort((a, b) => b.length - a.length)[0];
+    const index = anchor ? lines.findIndex(line => line.includes(anchor)) : -1;
+    const hint = index < 0 ? "Use search_content to locate the current text" :
+        `Use read_file with line=${Math.max(1, index - 5)} and limit=20 to inspect the match near line ${index + 1}`;
+    return `Error: old_string not found in ${path}. ${hint}, then retry with a unique exact snippet including indentation.`;
+}
+
+export async function executeTool(
     session: Session,
     client: acp.AgentContext,
     sessionId: string,
@@ -780,22 +874,21 @@ async function executeTool(
     args: Record<string, unknown>,
     tracker?: FileChangeTracker
 ): Promise<string> {
+    session.abort?.signal.throwIfAborted();
     if (name === "read_file") {
-        const path = String(args.path);
+        const path = workspacePath(session.cwd, args.path);
         const line = typeof args.line === "number" ? args.line : undefined;
         const limit = typeof args.limit === "number" ? args.limit : undefined;
-        const response = await client.request(acp.methods.client.fs.readTextFile, {
-            sessionId, path, line, limit
-        });
+        const response = await readWorkspaceFile(session, client, path, line, limit);
         return response.content;
     }
 
     if (name === "write_file") {
         if (session.mode === "plan") return "DENIED: plan mode is read-only.";
-        const path = String(args.path);
-        const content = String(args.content);
-        const abs = isAbsolute(path) ? path : join(session.cwd, path);
-        const existed = existsSync(abs);
+        const path = workspacePath(session.cwd, args.path);
+        if (typeof args.content !== "string") return "Error: write_file requires string content.";
+        const content = args.content;
+        const existed = existsSync(path);
         const check = permissionCheck(session, "edit");
         if (check === "denied") return "DENIED by user.";
         if (check === "ask") {
@@ -804,20 +897,19 @@ async function executeTool(
             if (outcome.remember === "allow") session.permissionMode.edit = "allow";
             if (!outcome.allowed) return "DENIED by user.";
         }
-        await client.request(acp.methods.client.fs.writeTextFile, {sessionId, path, content});
-        if (tracker && !tracker.has(abs)) tracker.set(abs, {path: abs, kind: existed ? "modified" : "created"});
+        await writeWorkspaceFile(session, client, path, content);
+        if (tracker && !tracker.has(path)) tracker.set(path, {path, kind: existed ? "modified" : "created"});
         return `Wrote ${path}`;
     }
 
     if (name === "edit_file") {
         if (session.mode === "plan") return "DENIED: plan mode is read-only.";
-        const path = String(args.path);
-        const oldString = String(args.old_string);
-        const newString = String(args.new_string);
+        const path = workspacePath(session.cwd, args.path);
+        if (typeof args.old_string !== "string" || typeof args.new_string !== "string") {
+            return "Error: edit_file requires both old_string and new_string as strings.";
+        }
         const replaceAll = args.all === true;
-        if (!oldString) return "Error: old_string cannot be empty.";
-        const abs = isAbsolute(path) ? path : join(session.cwd, path);
-        if (!existsSync(abs)) return `Error: file not found: ${path}`;
+        if (!args.old_string) return "Error: old_string cannot be empty.";
         const check = permissionCheck(session, "edit");
         if (check === "denied") return "DENIED by user.";
         if (check === "ask") {
@@ -826,19 +918,22 @@ async function executeTool(
             if (outcome.remember === "allow") session.permissionMode.edit = "allow";
             if (!outcome.allowed) return "DENIED by user.";
         }
-        const response = await client.request(acp.methods.client.fs.readTextFile, {sessionId, path});
+        const response = await readWorkspaceFile(session, client, path);
         const content: string = response.content;
+        const newline = content.includes("\r\n") ? "\r\n" : "\n";
+        const oldString = args.old_string.replace(/\r?\n/g, newline);
+        const newString = args.new_string.replace(/\r?\n/g, newline);
         let count = 0;
         let idx = 0;
         while ((idx = content.indexOf(oldString, idx)) !== -1) {
             count++;
             idx += oldString.length;
         }
-        if (count === 0) return `Error: old_string not found in ${path}. Make sure it matches the file content exactly (including whitespace and indentation).`;
+        if (count === 0) return editMiss(path, content, oldString);
         if (count > 1 && !replaceAll) return `Error: old_string found ${count} times in ${path}. Provide a longer unique string, or set all=true to replace all occurrences.`;
-        const updated = replaceAll ? content.split(oldString).join(newString) : content.replace(oldString, newString);
-        await client.request(acp.methods.client.fs.writeTextFile, {sessionId, path, content: updated});
-        if (tracker && !tracker.has(abs)) tracker.set(abs, {path: abs, kind: "modified"});
+        const updated = replaceAll ? content.split(oldString).join(newString) : content.replace(oldString, () => newString);
+        await writeWorkspaceFile(session, client, path, updated, content);
+        if (tracker && !tracker.has(path)) tracker.set(path, {path, kind: "modified"});
         return `Edited ${path} (${count} occurrence${count > 1 ? "s" : ""} replaced)`;
     }
 
@@ -864,37 +959,28 @@ async function executeTool(
             }
         }
 
+        const signal = session.abort?.signal;
+        signal?.throwIfAborted();
+        const terminal = acp.methods.client.terminal;
+        let created;
         try {
-            const created = await client.request(acp.methods.client.terminal.create, {
-                sessionId,
-                command,
-                args: rawArgs,
-                cwd,
-                outputByteLimit: 200000
-            });
-            try {
-                const waited = await client.request(acp.methods.client.terminal.waitForExit, {
-                    sessionId,
-                    terminalId: created.terminalId
-                });
-                const output = await client.request(acp.methods.client.terminal.output, {
-                    sessionId,
-                    terminalId: created.terminalId
-                });
-                return JSON.stringify({exitCode: waited.exitCode, signal: waited.signal, output: output.output}, null, 2);
-            } finally {
-                await client.request(acp.methods.client.terminal.release, {
-                    sessionId,
-                    terminalId: created.terminalId
-                }).catch(() => undefined);
-            }
+            created = await bounded(client.request(terminal.create, {
+                sessionId, command, args: rawArgs, cwd, outputByteLimit: 200000
+            }), signal);
         } catch (err) {
-            const msg = err instanceof Error ? err.message : String(err);
-            if (/terminal|shell|not available/i.test(msg)) {
-                log("terminal API unavailable, falling back to local exec:", command, rawArgs.join(" "));
-                return await localExec(command, rawArgs, cwd);
+            signal?.throwIfAborted();
+            if (err instanceof Error && /not available|not supported|must be implemented|method not found/i.test(err.message)) {
+                return localExec(command, rawArgs, cwd, signal);
             }
             throw err;
+        }
+        const params = {sessionId, terminalId: created.terminalId};
+        try {
+            const waited = await bounded(client.request<acp.WaitForTerminalExitResponse>(terminal.waitForExit, params), signal);
+            const output = await bounded(client.request<acp.TerminalOutputResponse>(terminal.output, params), signal);
+            return JSON.stringify({...waited, output: output.output}, null, 2);
+        } finally {
+            await bounded(client.request(terminal.release, params), undefined, 5000).catch(() => undefined);
         }
     }
 
@@ -972,7 +1058,7 @@ async function executeTool(
     return `Unknown tool: ${name}`;
 }
 
-async function runAgentTurn(session: Session, client: acp.AgentContext, userText: string): Promise<acp.StopReason> {
+export async function runAgentTurn(session: Session, client: acp.AgentContext, userText: string): Promise<acp.StopReason> {
     const system = [
         "You are Ollama ACP, a local autonomous coding agent running inside IntelliJ IDEA.",
         "You are not a chat-only assistant. You can inspect files, modify files, run commands, run tests/builds, and iterate.",
@@ -991,7 +1077,6 @@ async function runAgentTurn(session: Session, client: acp.AgentContext, userText
 
     if (session.messages.length === 0) session.messages.push({role: "system", content: system});
     session.messages.push({role: "user", content: userText});
-    session.compactedTurn = false;
 
     const before = snapshotFiles(session.cwd);
     const tracker: FileChangeTracker = new Map();
@@ -1004,29 +1089,19 @@ async function runAgentTurn(session: Session, client: acp.AgentContext, userText
     };
 
     const maxSteps = Number(process.env.MAX_AGENT_STEPS ?? 200);
+    let retries = 0;
     for (let step = 0; step < maxSteps; step++) {
         if (session.abort?.signal.aborted) return finish("cancelled");
 
-        ollama.setThinking(true);
-        await emitUpdate(client, session.id, {
-            sessionUpdate: "agent_thought_chunk",
-        });
-
-        if (!session.compactedTurn) {
-            const numCtx = ollama.getNumCtx();
-            if (shouldCompressMessages(session.messages, numCtx, session.lastPromptTokens)) {
-                log("context compression triggered", session.id, "numCtx:", numCtx, "lastPromptTokens:", session.lastPromptTokens ?? "unknown");
-                await emitUpdate(client, session.id, {
-                    sessionUpdate: "agent_thought_chunk",
-                    content: {type: "text", text: "The conversation is approaching the model's context window. Summarizing the earlier part of the conversation so we can keep going."}
-                });
-                const ok = await compressContext(session, session.abort?.signal);
-                if (ok) session.compactedTurn = true;
-            }
-        }
-
         let response: OllamaResponse;
         try {
+            if (shouldCompressMessages(session.messages, ollama.getNumCtx(), session.lastPromptTokens)) {
+                await emitUpdate(client, session.id, {
+                    sessionUpdate: "agent_thought_chunk",
+                    content: {type: "text", text: "Summarizing earlier work to free up context."}
+                });
+                await compressContext(session, session.abort?.signal);
+            }
             const emitChunk = async (chunk: OllamaChunk): Promise<void> => {
                 if (chunk.message?.thinking) {
                     await emitUpdate(client, session.id, {
@@ -1043,10 +1118,17 @@ async function runAgentTurn(session: Session, client: acp.AgentContext, userText
             };
             response = await ollama.chat(session.messages, TOOLS, emitChunk, session.abort?.signal);
         } catch (err) {
-            if (err instanceof Error && err.name === "AbortError") return finish("cancelled");
+            if (session.abort?.signal.aborted) return finish("cancelled");
             const msg = err instanceof Error ? err.message : String(err);
             log("ollama.chat error", session.id, msg);
-            session.messages.push({role: "system", content: `The previous model call failed: ${msg}`});
+            if (retries < 2 && /fetch failed|terminated|Incomplete Ollama stream|idle timeout|failed: 50[234]/i.test(msg)) {
+                retries++;
+                await emitUpdate(client, session.id, {
+                    sessionUpdate: "agent_thought_chunk",
+                    content: {type: "text", text: "Ollama was interrupted. Retrying the current step."}
+                });
+                continue;
+            }
             const health = ollama.getHealth();
             const errorText = health.ok
                 ? `[Ollama error] ${msg}`
@@ -1061,6 +1143,20 @@ async function runAgentTurn(session: Session, client: acp.AgentContext, userText
         const assistant = response.message;
         session.lastPromptTokens = response.prompt_eval_count;
         log("ollama response", session.id, "step:", step + 1, "tool_calls:", assistant.tool_calls?.length ?? 0, "content:", (assistant.content ?? "").slice(0, 200));
+        if (session.abort?.signal.aborted) return finish("cancelled");
+        if (response.done_reason === "length" || (!assistant.tool_calls?.length && !assistant.content.trim())) {
+            if (retries++ < 2) {
+                if (assistant.content.trim()) session.messages.push({role: "assistant", content: assistant.content});
+                session.messages.push({role: "user", content: "Continue the unfinished task from the last result. Use tools as needed and provide a final answer."});
+                continue;
+            }
+            await emitUpdate(client, session.id, {
+                sessionUpdate: "agent_message_chunk",
+                content: {type: "text", text: "Ollama repeatedly returned an empty or truncated response. The task is incomplete."}
+            });
+            return finish("max_tokens");
+        }
+        retries = 0;
         session.messages.push({
             role: "assistant",
             content: assistant.content,
@@ -1070,7 +1166,9 @@ async function runAgentTurn(session: Session, client: acp.AgentContext, userText
         const calls = assistant.tool_calls ?? [];
         if (calls.length === 0) return finish("end_turn");
 
+        const resultLimit = Math.max(512, Math.floor(ollama.getNumCtx() / calls.length));
         for (const call of calls) {
+            if (session.abort?.signal.aborted) return finish("cancelled");
             const id = randomUUID();
             const title = `${call.function.name}`;
             await emitUpdate(client, session.id, {
@@ -1090,12 +1188,15 @@ async function runAgentTurn(session: Session, client: acp.AgentContext, userText
                 result = `Tool error: ${error instanceof Error ? error.message : String(error)}`;
                 log("tool_error", session.id, call.function.name, result);
             }
+            if (result.length > resultLimit) {
+                result = result.slice(0, resultLimit) + "\n[Output truncated. Request a smaller range or narrow the query.]";
+            }
             log("tool_result", session.id, call.function.name, result.slice(0, 300));
 
             await emitUpdate(client, session.id, {
                 sessionUpdate: "tool_call_update",
                 toolCallId: id,
-                status: result.startsWith("Tool error:") || result.startsWith("DENIED") ? "failed" : "completed",
+                status: result.startsWith("Error:") || result.startsWith("Tool error:") || result.startsWith("DENIED") ? "failed" : "completed",
                 content: [{type: "content", content: {type: "text", text: result.slice(0, 12000)}}]
             });
 
@@ -1261,6 +1362,7 @@ State:
 app.onRequest("initialize", (ctx: any) => {
     log("initialize", "client:", JSON.stringify(ctx.params?.clientInfo));
     const caps = ctx.params?.clientCapabilities;
+    fileCapabilities = caps?.fs ?? {};
     supportsElicitationForm = Boolean(caps?.elicitation?.form);
     clientName = ctx.params?.clientInfo?.name ?? "unknown";
     return {
@@ -1503,6 +1605,7 @@ app.onRequest("session/set_mode", (ctx: any) => {
 app.onRequest("session/prompt", async (ctx: any) => {
     const session = sessions.get(ctx.params.sessionId);
     if (!session) throw acp.RequestError.invalidParams(undefined, "Unknown session");
+    if (session.abort) throw acp.RequestError.invalidParams(undefined, "Session already has an active prompt");
     session.abort = new AbortController();
     try {
         const text = textFromPrompt(ctx.params.prompt);
