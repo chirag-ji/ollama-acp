@@ -1,8 +1,8 @@
-# Ollama ACP
+# <img src="./icon.svg" alt="" width="32" height="32"> Ollama ACP
 
 A local, ACP-native coding agent for JetBrains IDEs backed by Ollama.
 
-It can inspect, edit, and test your code, run shell commands, and iterate until the task is done. All filesystem, terminal, and permission operations run through the ACP client (IntelliJ / JetBrains AI Assistant).
+It can inspect, edit, and test your code, run shell commands, and iterate until the task is done. It prefers IDE file and terminal operations and supports local fallbacks when those operations are unavailable.
 
 ## Install
 

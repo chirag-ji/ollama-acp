@@ -11,12 +11,21 @@
     ".": "./dist/index.js"
   },
   "files": [
-    "dist"
+    "dist",
+    "registry/ollama-acp/icon.svg"
   ],
+  "publishConfig": {
+    "access": "public",
+    "registry": "https://registry.npmjs.org/"
+  },
   "engines": { "node": ">=20" },
   "scripts": {
     "build": "tsc -p tsconfig.json",
-    "prepublishOnly": "npm run build",
+    "registry:sync": "node scripts/registry.mjs --sync",
+    "release:check": "node scripts/registry.mjs && npm run build && npm test",
+    "prepublishOnly": "npm run release:check",
+    "release:preview": "npm run release:check && npm pack --dry-run",
+    "release:public": "npm publish --access public",
     "start": "node dist/index.js",
     "setup": "node dist/index.js --setup",
     "dev": "tsx src/index.ts",

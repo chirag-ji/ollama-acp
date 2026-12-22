@@ -1,4 +1,4 @@
-# Ollama ACP Agent
+# <img src="./registry/ollama-acp/icon.svg" alt="" width="32" height="32"> Ollama ACP Agent
 
 A local, ACP-native coding agent for IntelliJ IDEA / JetBrains AI Assistant backed by Ollama.
 
@@ -24,9 +24,9 @@ It is deliberately **not chat-only**. The agent loop can:
 
 Ollama's local API does not require authentication. For remote/authenticated servers, a Bearer token can be configured at setup. Ollama supports tool calling and multi-turn agent loops through `/api/chat`. See the official docs for the API and tool-calling behavior.
 
-## Install from the ACP registry
+## Install from npm
 
-`ollama-acp` is listed in the [ACP registry](https://github.com/agentclientprotocol/registry) and can be run directly with `npx`:
+After the first public npm release, run the agent with `npx` or install it globally with `npm install -g ollama-acp`.
 
 ```bash
 npx ollama-acp
@@ -113,6 +113,19 @@ Live agent settings appear in the IDE's agent configuration panel as ACP config 
 - **Context Size** — the `num_ctx` sent with each request. Options are labeled by size: `Very small (4k)`, `Small (8k)`, `Medium (16k)`, `Large (32k)`, `Very large (64k)`, `Extra large (128k)`.
 
 The context size stays in sync with the selected model in real time. On every session, model switch, or connection retry, the agent reads the model's maximum context length (`context_length` from Ollama's `/api/show`, reported in `_meta.maxContext`), hides options above that limit, and automatically clamps the active context size down to the model's max — so a small model is never asked to run an oversized context window.
+
+## Publishing a release
+
+1. For the first release, keep version `0.1.0`. For later releases, run `npm version patch --no-git-tag-version` or choose the appropriate version bump.
+2. Run `npm run registry:sync` and `npm run release:preview`. Commit the package files and updated registry entry to `main`.
+3. In GitHub Actions, select **Publish to npm** and run it on `main`. The default run tests the installed CLI and previews publication. Download the package and registry entry from the workflow artifacts.
+4. To publish, run the workflow on `main` with the publish checkbox selected. Configure the repository secret `NPM_TOKEN` with npm publish access for the first release. For subsequent releases, configure [npm trusted publishing](https://docs.npmjs.com/trusted-publishers/) for `chirag-ji/ollama-acp` and `publish.yml` to use GitHub OIDC and remove the token.
+
+For a local release, sign in with `npm login` and run `npm run release:public` from a clean checkout after `npm ci`. This publishes to public npm. Choose one publication method per version.
+
+### ACP directory listing
+
+After the package is available on npm, submit the contents of `registry/ollama-acp/` under `ollama-acp/` at the root of the [ACP registry](https://github.com/agentclientprotocol/registry/blob/main/CONTRIBUTING.md) in a pull request. Update the pinned package version there for later releases.
 
 ## Architecture
 

@@ -1,0 +1,68 @@
+name: Publish to npm
+
+on:
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: Publish the tested package publicly to npm
+        type: boolean
+        required: true
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: npm-release
+  cancel-in-progress: false
+
+jobs:
+  package:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci
+      - run: npm run release:check
+      - run: npm pack
+      - name: Verify the installed CLI
+        run: |
+          npm install --global --prefix "$RUNNER_TEMP/cli" --ignore-scripts ./ollama-acp-*.tgz
+          "$RUNNER_TEMP/cli/bin/ollama-acp" --help | grep -F "ollama-acp --setup"
+      - name: Preview public release
+        run: npm publish ./ollama-acp-*.tgz --access public --dry-run
+      - uses: actions/upload-artifact@v4
+        with:
+          name: npm-package
+          path: ollama-acp-*.tgz
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        with:
+          name: acp-registry-entry
+          path: registry/ollama-acp/
+          if-no-files-found: error
+
+  publish:
+    needs: package
+    if: inputs.publish && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: npm-package
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          registry-url: https://registry.npmjs.org/
+      - name: Publish the tested tarball
+        run: npm publish ./ollama-acp-*.tgz --access public --ignore-scripts
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
