@@ -74,7 +74,7 @@ it("resumes a turn after a dropped stream without replaying a completed read", a
         JSON.stringify({message: {tool_calls: [call]}, done: false}),
         JSON.stringify({message: {content: "Finished"}, done: true})
     ];
-    const fetchMock = vi.fn(async (_url: string, init: RequestInit) => new Response(responses.shift()));
+    const fetchMock = vi.fn(async (_url: string, _init: RequestInit) => new Response(responses.shift()));
     vi.stubGlobal("fetch", fetchMock);
     try {
         const stop = await runAgentTurn({

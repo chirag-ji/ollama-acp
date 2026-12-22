@@ -1,7 +1,16 @@
 import {describe, it, expect} from "vitest";
-import {spawn} from "node:child_process";
+import {execFileSync, spawn, type ChildProcess, type ChildProcessWithoutNullStreams} from "node:child_process";
 import {createServer, type Server} from "node:http";
-import {mkdtempSync, readFileSync, existsSync, mkdirSync, writeFileSync, appendFileSync, rmSync} from "node:fs";
+import {
+    symlinkSync,
+    mkdtempSync,
+    readFileSync,
+    existsSync,
+    mkdirSync,
+    writeFileSync,
+    appendFileSync,
+    rmSync
+} from "node:fs";
 import {tmpdir} from "node:os";
 import {join} from "node:path";
 import type {PromptRequest} from "@agentclientprotocol/sdk";
@@ -16,7 +25,7 @@ import {
     shouldCompressMessages,
     compressMessages
 } from "../src/index.js";
-import {OllamaClient} from "../src/ollama.js";
+import {OllamaClient, type OllamaMessage} from "../src/ollama.js";
 
 describe("textFromPrompt", () => {
     it("extracts plain text", () => {
@@ -124,6 +133,17 @@ describe("OllamaClient context size", () => {
 const tmpHome = () => mkdtempSync(join(tmpdir(), "acp-test-"));
 
 describe("ACP", () => {
+    it.skipIf(process.platform === "win32")("starts from an npm-style bin symlink", () => {
+        const root = mkdtempSync(join(tmpdir(), "acp-bin-"));
+        try {
+            const bin = join(root, "ollama-acp");
+            symlinkSync(join(process.cwd(), "dist", "index.js"), bin);
+            expect(execFileSync(process.execPath, [bin, "--help"], {encoding: "utf8"})).toContain("ollama-acp --setup");
+        } finally {
+            rmSync(root, {recursive: true, force: true});
+        }
+    });
+
     it("answers initialize", async () => {
         const p = spawn(process.execPath, ["dist/index.js"], {
             env: {...process.env, HOME: tmpHome()},
@@ -218,18 +238,18 @@ describe("ACP", () => {
     });
 });
 
-function waitForInitialize(p: any): Promise<any> {
+function waitForInitialize(p: ChildProcessWithoutNullStreams): Promise<void> {
     return new Promise((resolve, reject) => {
         let b = "";
         const timer = setTimeout(() => reject(new Error("timeout waiting for initialize")), 5000);
-        p.stdout.on("data", (d: string) => {
+        p.stdout.on("data", d => {
             b += d.toString();
             for (const line of b.split("\n").slice(0, -1)) {
                 try {
                     const j = JSON.parse(line);
                     if (j.id === 1) {
                         clearTimeout(timer);
-                        resolve(j);
+                        resolve();
                         return;
                     }
                 } catch {
@@ -246,7 +266,7 @@ function waitForInitialize(p: any): Promise<any> {
     });
 }
 
-function waitForExit(p: any): Promise<number | null> {
+function waitForExit(p: ChildProcess): Promise<number | null> {
     return new Promise(resolve => {
         p.on("exit", code => resolve(code));
         setTimeout(() => {
@@ -266,7 +286,7 @@ function runStatus(home: string): Promise<string> {
         });
         let out = "";
         const timer = setTimeout(() => reject(new Error("timeout waiting for --status")), 5000);
-        p.stdout.on("data", (d: string) => {
+        p.stdout.on("data", d => {
             out += d.toString();
         });
         p.on("exit", code => {
@@ -418,7 +438,7 @@ describe("OllamaClient auth", () => {
     });
 
     it("surfaces a clear hint when a server rejects auth", async () => {
-        const server = createServer((req, res) => {
+        const server = createServer((_req, res) => {
             res.statusCode = 401;
             res.end('{"error":"unauthorized"}');
         });
@@ -459,7 +479,7 @@ describe("OllamaClient streaming chat", () => {
             '{"message":{"role":"assistant","tool_calls":[{"function":{"name":"read_file","arguments":{"path":"a"}}}]}}',
             '{"prompt_eval_count":1234,"done":true}'
         ];
-        const server = createServer((req, res) => {
+        const server = createServer((_req, res) => {
             res.setHeader("content-type", "application/x-ndjson");
             res.end(chunks.join("\n") + "\n");
         });
@@ -485,7 +505,7 @@ describe("OllamaClient streaming chat", () => {
     });
 
     it("aggregates content delivered across partial lines", async () => {
-        const server = createServer((req, res) => {
+        const server = createServer((_req, res) => {
             res.writeHead(200, {"content-type": "application/x-ndjson"});
             res.write('{"message":{"role":"assistant","content":"Hel');
             setTimeout(() => {
@@ -510,7 +530,7 @@ describe("OllamaClient streaming chat", () => {
             '{"message":{"tool_calls":[{"function":{"name":"write_file","arguments":{"path":"b.ts","content":"hello"}}}]}}',
             '{"done":true}'
         ];
-        const server = createServer((req, res) => {
+        const server = createServer((_req, res) => {
             res.setHeader("content-type", "application/x-ndjson");
             res.end(chunks.join("\n") + "\n");
         });
@@ -533,7 +553,7 @@ describe("OllamaClient streaming chat", () => {
             '{"message":{"tool_calls":[{"function":{"name":"write_file","arguments":{"path":"b.ts","content":"hello"}}}]}}',
             '{"done":true}'
         ];
-        const server = createServer((req, res) => {
+        const server = createServer((_req, res) => {
             res.setHeader("content-type", "application/x-ndjson");
             res.end(chunks.join("\n") + "\n");
         });
@@ -552,7 +572,7 @@ describe("OllamaClient streaming chat", () => {
 
     it("rejects with AbortError when aborted mid-stream", async () => {
         const controller = new AbortController();
-        const server = createServer((req, res) => {
+        const server = createServer((_req, res) => {
             res.writeHead(200, {"content-type": "application/x-ndjson"});
             res.write('{"message":{"role":"assistant","content":"first"}}\n');
             setTimeout(() => res.end('{"message":{"role":"assistant","content":"second"}}\n{"done":true}\n'), 500);
@@ -574,7 +594,7 @@ describe("OllamaClient streaming chat", () => {
 
     it("falls back to non-thinking mode when the server rejects the think flag", async () => {
         let calls = 0;
-        const server = createServer((req, res) => {
+        const server = createServer((_req, res) => {
             res.setHeader("content-type", "application/x-ndjson");
             calls++;
             if (calls === 1) {
@@ -600,7 +620,7 @@ describe("OllamaClient streaming chat", () => {
 
 describe("OllamaClient connection health", () => {
     it("is reachable by default and reports a clean probe", async () => {
-        const server = createServer((req, res) => {
+        const server = createServer((_req, res) => {
             res.setHeader("content-type", "application/json");
             res.end('{"models":[{"name":"qwen3-coder"}]}');
         });
@@ -627,7 +647,7 @@ describe("OllamaClient connection health", () => {
 
     it("returns the last known model list while the server is unreachable", async () => {
         let server: Server | undefined;
-        server = createServer((req, res) => {
+        server = createServer((_req, res) => {
             res.setHeader("content-type", "application/json");
             res.end('{"models":[{"name":"qwen3-coder"},{"name":"llama3"}]}');
         });
@@ -645,7 +665,7 @@ describe("OllamaClient connection health", () => {
 
     it("recovers once the server comes back online", async () => {
         let up = false;
-        const server = createServer((req, res) => {
+        const server = createServer((_req, res) => {
             if (!up) {
                 res.destroy();
                 return;
@@ -694,7 +714,7 @@ describe("OllamaClient connection health", () => {
     });
 
     it("summarize marks the server unreachable when the request fails", async () => {
-        const server = createServer((req, res) => {
+        const server = createServer((_req, res) => {
             res.destroy();
         });
         await new Promise<void>(r => server.listen(0, "127.0.0.1", r));
@@ -747,7 +767,7 @@ describe("context compression", () => {
     });
 
     it("replaces older messages with a summary, keeping system and the recent tail", () => {
-        const msgs = [sys];
+        const msgs: OllamaMessage[] = [sys];
         for (let i = 0; i < 20; i++) msgs.push(i % 2 ? asst(`a${i}`) : user(`u${i}`));
         const out = compressMessages(msgs, "FOLDED", 8);
         expect(out[0].role).toBe("system");
