@@ -1,4 +1,5 @@
-import {readdirSync, readFileSync, statSync, type Dirent} from "node:fs";
+import {createHash} from "node:crypto";
+import {type Dirent, readdirSync, readFileSync, statSync} from "node:fs";
 import {join, relative} from "node:path";
 
 const SKIP_DIRS = new Set(["node_modules", ".git", ".venv", "__pycache__", "build", "dist", ".idea", "target", ".gradle"]);
@@ -79,7 +80,33 @@ export function searchContentSync(root: string, query: string, filePattern?: str
 }
 
 export type FileChange = { path: string; change: "created" | "modified" | "deleted" };
-export type FileChangeTracker = Map<string, { path: string; kind: "created" | "modified" }>;
+export type FileChangeTracker = Map<string, {
+    path: string;
+    kind: FileChange["change"];
+    originalHash?: string;
+}>;
+
+export type RecordedChange = FileChange & { oldText?: string | null; newText?: string };
+
+function fingerprint(text: string): string {
+    return createHash("sha256").update(text).digest("hex");
+}
+
+// Fold each operation into a net change without retaining entire files in memory.
+export function recordChange(tracker: FileChangeTracker, change: RecordedChange): void {
+    const {path, oldText, newText} = change;
+    const prior = tracker.get(path);
+    const created = prior ? prior.kind === "created" : change.change === "created";
+    const originalHash = prior ? prior.originalHash :
+        typeof oldText === "string" ? fingerprint(oldText) : undefined;
+    if ((created && change.change === "deleted") ||
+        (originalHash && newText !== undefined && fingerprint(newText) === originalHash)) {
+        tracker.delete(path);
+        return;
+    }
+    const kind = change.change === "deleted" ? "deleted" : created ? "created" : "modified";
+    tracker.set(path, {path, kind, originalHash});
+}
 
 export function snapshotFiles(root: string): Map<string, string> {
     const snapshot = new Map<string, string>();

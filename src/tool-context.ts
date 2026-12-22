@@ -1,13 +1,20 @@
 import type {Session} from "./session.js";
 import type {AgentContext, ToolKind} from "@agentclientprotocol/sdk";
-import type {FileChangeTracker} from "./workspace.js";
+import {type FileChangeTracker, recordChange, type RecordedChange} from "./workspace.js";
 
 export type ToolContext = {
     session: Session;
     client: AgentContext;
     args: Record<string, unknown>;
     tracker?: FileChangeTracker;
+    toolCallId?: string;
+    onChange?: (change: RecordedChange) => void;
 };
+
+export function reportChange(context: ToolContext, change: RecordedChange): void {
+    if (context.tracker) recordChange(context.tracker, change);
+    context.onChange?.(change);
+}
 
 export type Tool = {
     kind: ToolKind;

@@ -24,7 +24,8 @@ export async function authorize(
     client: acp.AgentContext,
     kind: "edit" | "execute",
     title: string,
-    location?: string
+    location?: string,
+    toolCallId: string = randomUUID()
 ): Promise<boolean> {
     const mode = session.permissionMode[kind];
     if (mode !== "prompt") return mode === "allow";
@@ -32,7 +33,7 @@ export async function authorize(
     const result = await bounded(client.request(acp.methods.client.session.requestPermission, {
         sessionId: session.id,
         toolCall: {
-            toolCallId: randomUUID(),
+            toolCallId,
             title,
             kind,
             status: "pending",

@@ -1,6 +1,7 @@
 import * as acp from "@agentclientprotocol/sdk";
 import {authorize, bounded} from "./requests.js";
-import type {ToolContext} from "./tool-context.js";
+import {reportChange, type ToolContext} from "./tool-context.js";
+import {diffSnapshots, snapshotFiles} from "./workspace.js";
 import {execFile} from "node:child_process";
 
 function localExec(command: string, args: string[], cwd: string, signal?: AbortSignal): Promise<string> {
@@ -29,7 +30,8 @@ function localExec(command: string, args: string[], cwd: string, signal?: AbortS
     });
 }
 
-export async function runCommand({session, client, args}: ToolContext): Promise<string> {
+export async function runCommand(context: ToolContext): Promise<string> {
+    const {session, client, args} = context;
     const command = String(args.command);
     const rawArgs = Array.isArray(args.args) ? args.args.map(String) : [];
     const cwd = typeof args.cwd === "string" ? args.cwd : session.cwd;
@@ -42,9 +44,21 @@ export async function runCommand({session, client, args}: ToolContext): Promise<
 
     if (session.mode === "agent") {
         const title = `Run: ${command} ${rawArgs.join(" ")}`;
-        if (!await authorize(session, client, "execute", title)) return "DENIED by user.";
+        if (!await authorize(session, client, "execute", title, undefined, context.toolCallId)) return "DENIED by user.";
     }
 
+    const before = snapshotFiles(session.cwd);
+    try {
+        return await executeCommand(context, command, rawArgs, cwd);
+    } finally {
+        // A command can change files even when it fails or is cancelled.
+        for (const change of diffSnapshots(before, snapshotFiles(session.cwd))) {
+            reportChange(context, change);
+        }
+    }
+}
+
+async function executeCommand({session, client}: ToolContext, command: string, rawArgs: string[], cwd: string) {
     const sessionId = session.id;
     const signal = session.abort?.signal;
     signal?.throwIfAborted();

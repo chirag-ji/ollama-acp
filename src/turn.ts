@@ -6,9 +6,7 @@ import type {Session} from "./session.js";
 import {invokeTool, type Tool} from "./tool-context.js";
 import {compressContext, shouldCompressMessages} from "./context.js";
 import {TOOLS} from "./tool-definitions.js";
-import {
-    snapshotFiles, diffSnapshots, mergeFileChanges, type FileChange, type FileChangeTracker
-} from "./workspace.js";
+import type {FileChange, FileChangeTracker, RecordedChange} from "./workspace.js";
 
 type Logger = (...args: unknown[]) => void;
 type TurnDependencies = {
@@ -56,19 +54,18 @@ async function emitFileChangesSummary(
     client: acp.AgentContext,
     sessionId: string,
     workspace: string,
-    tracker: FileChangeTracker | undefined,
-    snapshotChanges: FileChange[]
+    tracker: FileChangeTracker
 ): Promise<void> {
-    const changes = mergeFileChanges(snapshotChanges, tracker);
+    const changes = Array.from(tracker.values(), ({path, kind}) => ({path, change: kind}));
     if (changes.length === 0) return;
     const order: Record<FileChange["change"], number> = {created: 0, modified: 1, deleted: 2};
     changes.sort((a, b) => order[a.change] - order[b.change] || a.path.localeCompare(b.path));
     const maxShown = 50;
     const shown = changes.slice(0, maxShown);
-    const label: Record<FileChange["change"], string> = {created: "A", modified: "M", deleted: "D"};
-    const lines = shown.map(c => `${label[c.change]}  ${relative(workspace, c.path) || c.path}`);
+    const label = {created: "Created", modified: "Modified", deleted: "Deleted"};
+    const lines = shown.map(c => `- ${label[c.change]} \`${relative(workspace, c.path) || c.path}\``);
     const more = changes.length > maxShown ? `\n… and ${changes.length - maxShown} more` : "";
-    const text = `File changes:\n${lines.join("\n")}${more}`;
+    const text = `\n\n**File changes**\n\n${lines.join("\n")}${more}`;
     try {
         await emitText(client, sessionId, "agent_message_chunk", text);
         log("file_changes_summary", sessionId, `${changes.length} changed files`);
@@ -129,10 +126,14 @@ async function runToolStep(
         rawInput: args
     });
 
+    const changes: RecordedChange[] = [];
     let result: string;
     try {
         log("tool_call", session.id, name, JSON.stringify(args).slice(0, 300));
-        result = await invokeTool(tool, name, {session, client, args, tracker});
+        result = await invokeTool(tool, name, {
+            session, client, args, tracker, toolCallId: id,
+            onChange: change => changes.push(change)
+        });
     } catch (error) {
         result = `Tool error: ${error instanceof Error ? error.message : String(error)}`;
         log("tool_error", session.id, name, result);
@@ -142,11 +143,17 @@ async function runToolStep(
     }
     log("tool_result", session.id, name, result.slice(0, 300));
 
+    const content: acp.ToolCallContent[] = [];
+    for (const {path, oldText, newText} of changes) {
+        if (newText !== undefined) content.push({type: "diff", path, oldText, newText});
+    }
+    content.push({type: "content", content: {type: "text", text: result.slice(0, 12000)}});
     await emitUpdate(client, session.id, {
         sessionUpdate: "tool_call_update",
         toolCallId: id,
         status: result.startsWith("Error:") || result.startsWith("Tool error:") || result.startsWith("DENIED") ? "failed" : "completed",
-        content: [{type: "content", content: {type: "text", text: result.slice(0, 12000)}}]
+        locations: changes.map(({path}) => ({path})),
+        content
     });
 
     session.messages.push({
@@ -231,15 +238,13 @@ export function createTurnRunner(deps: TurnDependencies) {
         if (!session.messages.length) session.messages.push({role: "system", content: systemPrompt(session)});
         session.messages.push({role: "user", content: userText});
 
-        const before = snapshotFiles(session.cwd);
         const tracker: FileChangeTracker = new Map();
         const heartbeat = startProgressHeartbeat(deps.log, client, session.id);
         try {
             return await runSteps(deps, session, client, tracker);
         } finally {
             clearInterval(heartbeat);
-            const changes = diffSnapshots(before, snapshotFiles(session.cwd));
-            await emitFileChangesSummary(deps.log, client, session.id, session.cwd, tracker, changes);
+            await emitFileChangesSummary(deps.log, client, session.id, session.cwd, tracker);
         }
     };
 }

@@ -1,7 +1,7 @@
 import * as acp from "@agentclientprotocol/sdk";
 import type {Session} from "./session.js";
 import {authorize, bounded} from "./requests.js";
-import type {ToolContext} from "./tool-context.js";
+import {reportChange, type ToolContext} from "./tool-context.js";
 import {existsSync, lstatSync, mkdirSync, readFileSync, writeFileSync} from "node:fs";
 import {dirname, isAbsolute, join, relative, resolve, sep} from "node:path";
 import {fileURLToPath} from "node:url";
@@ -96,19 +96,30 @@ export async function readFileTool({session, client, args}: ToolContext): Promis
     return response.content;
 }
 
-export async function writeFileTool({session, client, args, tracker}: ToolContext): Promise<string> {
+async function applyWrite(context: ToolContext, path: string, oldText: string | null, newText: string) {
+    if (oldText === newText) return false;
+    await writeWorkspaceFile(context.session, context.client, path, newText, oldText ?? undefined);
+    reportChange(context, {path, change: oldText === null ? "created" : "modified", oldText, newText});
+    return true;
+}
+
+export async function writeFileTool(context: ToolContext): Promise<string> {
+    const {session, client, args, tracker} = context;
     if (session.mode === "plan") return "DENIED: plan mode is read-only.";
     const path = workspacePath(session.cwd, args.path);
     if (typeof args.content !== "string") return "Error: write_file requires string content.";
     const content = args.content;
-    const existed = existsSync(path);
-    if (!await authorize(session, client, "edit", `Write ${path}`, path)) return "DENIED by user.";
-    await writeWorkspaceFile(session, client, path, content);
-    if (tracker && !tracker.has(path)) tracker.set(path, {path, kind: existed ? "modified" : "created"});
+    if (!await authorize(session, client, "edit", `Write ${path}`, path, context.toolCallId)) return "DENIED by user.";
+    // A previous IDE write may still be buffered and absent from disk.
+    const prior = tracker?.get(path);
+    const exists = existsSync(path) || (prior && prior.kind !== "deleted");
+    const original = exists ? (await readWorkspaceFile(session, client, path)).content : null;
+    if (!await applyWrite(context, path, original, content)) return `Unchanged ${path}`;
     return `Wrote ${path}`;
 }
 
-export async function editFileTool({session, client, args, tracker}: ToolContext): Promise<string> {
+export async function editFileTool(context: ToolContext): Promise<string> {
+    const {session, client, args} = context;
     if (session.mode === "plan") return "DENIED: plan mode is read-only.";
     const path = workspacePath(session.cwd, args.path);
     if (typeof args.old_string !== "string" || typeof args.new_string !== "string") {
@@ -116,7 +127,7 @@ export async function editFileTool({session, client, args, tracker}: ToolContext
     }
     const replaceAll = args.all === true;
     if (!args.old_string) return "Error: old_string cannot be empty.";
-    if (!await authorize(session, client, "edit", `Edit ${path}`, path)) return "DENIED by user.";
+    if (!await authorize(session, client, "edit", `Edit ${path}`, path, context.toolCallId)) return "DENIED by user.";
     const response = await readWorkspaceFile(session, client, path);
     const content: string = response.content;
     const newline = content.includes("\r\n") ? "\r\n" : "\n";
@@ -131,7 +142,6 @@ export async function editFileTool({session, client, args, tracker}: ToolContext
     if (count === 0) return editMiss(path, content, oldString);
     if (count > 1 && !replaceAll) return `Error: old_string found ${count} times in ${path}. Provide a longer unique string, or set all=true to replace all occurrences.`;
     const updated = replaceAll ? content.split(oldString).join(newString) : content.replace(oldString, () => newString);
-    await writeWorkspaceFile(session, client, path, updated, content);
-    if (tracker && !tracker.has(path)) tracker.set(path, {path, kind: "modified"});
+    if (!await applyWrite(context, path, content, updated)) return `Unchanged ${path}`;
     return `Edited ${path} (${count} occurrence${count > 1 ? "s" : ""} replaced)`;
 }
