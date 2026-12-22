@@ -77,6 +77,10 @@ OLLAMA_MODEL=qwen3-coder
 MAX_AGENT_STEPS=40
 ```
 
+The agent retries an interrupted model step up to twice. A chat stream times out after three minutes without a chunk. Terminal commands have a two-minute wait limit. Large tool results are shortened before entering the model context.
+
+If the IDE reports that file access is unimplemented, the agent can read and write files directly inside the workspace. The existing edit permissions still apply. Direct access skips symlinks and sees only saved file contents.
+
 Working shimmer: while a turn is in flight, the agent sends a progress heartbeat on a timer so the IDE keeps its thinking shimmer above the input visible even during long tool calls or silent model thinking. The heartbeat interval in milliseconds can be tuned with `OLLAMA_PROGRESS_HEARTBEAT_MS` (default `4000`, minimum `1000`).
 
 Optional environment variable for remote/authenticated Ollama servers:
@@ -132,7 +136,22 @@ ollama-acp
               +-- local model + tool calls
 ```
 
-The important design choice is that the agent does **not** directly manipulate the IntelliJ project filesystem or shell. It asks the ACP client to perform those operations, which is what makes the integration compatible with IDE-side permission and tool UI.
+The agent prefers IntelliJ for file reads, writes, and terminal commands. It can use local fallbacks when the client lacks those operations. Successful file writes and edits send ACP diffs and file locations to the IDE. The end-of-turn summary lists net changes, so reverting a direct edit removes it from the summary.
+
+Command changes are inferred from file sizes and modification times immediately before and after execution. They include file locations only. Concurrent edits during a command may appear in the summary, and ignored directories such as `node_modules` and `build` are excluded from these scans.
+
+### Source layout
+
+| Module in `src/` | Responsibility |
+| --- | --- |
+| `index.ts` | ACP handlers, settings, startup, and tool registration |
+| `turn.ts` | Model steps, retries, tool updates, and turn cleanup |
+| `ollama.ts` and `context.ts` | Ollama transport and conversation compression |
+| `session.ts` and `requests.ts` | Session state, request timeouts, and permission decisions |
+| `tool-definitions.ts` and `tool-context.ts` | Model-facing schemas and the shared tool interface |
+| `file-tools.ts`, `command.ts`, and `workspace.ts` | File operations, command execution, search, and change tracking |
+
+To add a tool, define its schema in `tool-definitions.ts`, implement a handler that accepts `ToolContext`, and register its ACP kind and handler in `index.ts`. TypeScript checks that every schema has a handler. Use `authorize` from `requests.ts` for actions requiring approval and check plan mode before making changes.
 
 ## Extending this toward a full coding agent
 
