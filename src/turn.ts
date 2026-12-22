@@ -1,0 +1,245 @@
+import * as acp from "@agentclientprotocol/sdk";
+import {randomUUID} from "node:crypto";
+import {relative} from "node:path";
+import type {OllamaClient, OllamaResponse, OllamaToolCall} from "./ollama.js";
+import type {Session} from "./session.js";
+import {invokeTool, type Tool} from "./tool-context.js";
+import {compressContext, shouldCompressMessages} from "./context.js";
+import {TOOLS} from "./tool-definitions.js";
+import {
+    snapshotFiles, diffSnapshots, mergeFileChanges, type FileChange, type FileChangeTracker
+} from "./workspace.js";
+
+type Logger = (...args: unknown[]) => void;
+type TurnDependencies = {
+    ollama: Pick<OllamaClient, "chat" | "getNumCtx" | "summarize" | "getHealth">;
+    lookupTool: (name: string) => Tool | undefined;
+    emitConfigUpdate: (client: acp.AgentContext, sessionId: string) => Promise<void>;
+    log: Logger;
+};
+
+const MAX_RETRIES = 2;
+
+function systemPrompt(session: Session): string {
+    return [
+        "You are Ollama ACP, a local autonomous coding agent running inside IntelliJ IDEA.",
+        "You are not a chat-only assistant. You can inspect files, modify files, run commands, run tests/builds, and iterate.",
+        `Workspace: ${session.cwd}`,
+        `Mode: ${session.mode}`,
+        session.mode === "plan"
+            ? "PLAN MODE: do not modify files or run mutating commands. Inspect and produce a concrete implementation plan."
+            : "AGENT MODE: autonomously work toward the user's goal. Inspect first, make focused edits, run relevant checks, fix failures, and summarize the result.",
+        "CRITICAL WORKFLOW: Before making any changes, explore the workspace thoroughly. Use list_directory and search_files to understand the project structure. Use search_content to find all usages of functions/classes you plan to modify. Use read_file to read related files that might need updates. Never assume file contents — always read them first.",
+        "When modifying a file, check for imports, usages, tests, and related code that may also need changes. Use search_content to find all references before editing.",
+        "EDITING RULES: To change an existing file, use edit_file with the exact old_string you want to replace and the replacement new_string. This avoids rewriting the whole file. old_string must match the file exactly — copy it from what you read, including indentation. If old_string appears more than once, make it longer until unique, or set all=true. Use write_file only to create a new file or to replace an entire file's content.",
+        "Prefer small, verifiable changes. Never invent file contents when you can read them.",
+        "Use tools instead of merely telling the user what they could do.",
+        "URL management: the \"Ollama URL\" dropdown in the IDE config UI has an \"Add new URL...\" entry that lets the user type a new server URL directly. You can also use list_urls to show saved URLs, add_url to add a server URL, remove_url to remove one. When the user asks to connect/switch to an Ollama server or mentions a URL, prefer list_urls/add_url."
+    ].join("\n");
+}
+
+async function emitUpdate(client: acp.AgentContext, sessionId: string, update: acp.SessionUpdate) {
+    await client.notify(acp.methods.client.session.update, {sessionId, update});
+}
+
+function emitText(
+    client: acp.AgentContext,
+    sessionId: string,
+    sessionUpdate: "agent_message_chunk" | "agent_thought_chunk",
+    text: string
+) {
+    return emitUpdate(client, sessionId, {sessionUpdate, content: {type: "text", text}});
+}
+
+async function emitFileChangesSummary(
+    log: Logger,
+    client: acp.AgentContext,
+    sessionId: string,
+    workspace: string,
+    tracker: FileChangeTracker | undefined,
+    snapshotChanges: FileChange[]
+): Promise<void> {
+    const changes = mergeFileChanges(snapshotChanges, tracker);
+    if (changes.length === 0) return;
+    const order: Record<FileChange["change"], number> = {created: 0, modified: 1, deleted: 2};
+    changes.sort((a, b) => order[a.change] - order[b.change] || a.path.localeCompare(b.path));
+    const maxShown = 50;
+    const shown = changes.slice(0, maxShown);
+    const label: Record<FileChange["change"], string> = {created: "A", modified: "M", deleted: "D"};
+    const lines = shown.map(c => `${label[c.change]}  ${relative(workspace, c.path) || c.path}`);
+    const more = changes.length > maxShown ? `\n… and ${changes.length - maxShown} more` : "";
+    const text = `File changes:\n${lines.join("\n")}${more}`;
+    try {
+        await emitText(client, sessionId, "agent_message_chunk", text);
+        log("file_changes_summary", sessionId, `${changes.length} changed files`);
+    } catch (err) {
+        log("file_changes_summary failed:", sessionId, err);
+    }
+}
+
+const PROGRESS_HEARTBEAT_MS = Math.max(1000, Number(process.env.OLLAMA_PROGRESS_HEARTBEAT_MS ?? 4000));
+
+function startProgressHeartbeat(log: Logger, client: acp.AgentContext, sessionId: string): NodeJS.Timeout {
+    const timer = setInterval(async () => {
+        try {
+            await emitText(client, sessionId, "agent_thought_chunk", "");
+        } catch (err) {
+            log("progress heartbeat failed:", err);
+        }
+    }, PROGRESS_HEARTBEAT_MS);
+    timer.unref();
+    return timer;
+}
+
+async function requestModelStep(
+    {ollama, log}: TurnDependencies, session: Session, client: acp.AgentContext
+): Promise<OllamaResponse> {
+    const signal = session.abort?.signal;
+    if (shouldCompressMessages(session.messages, ollama.getNumCtx(), session.lastPromptTokens)) {
+        await emitText(client, session.id, "agent_thought_chunk", "Summarizing earlier work to free up context.");
+        await compressContext(ollama, session, signal, log);
+    }
+    return ollama.chat(session.messages, TOOLS, async ({message}) => {
+        if (message?.thinking) {
+            await emitText(client, session.id, "agent_thought_chunk", message.thinking);
+        }
+        if (message?.content) {
+            await emitText(client, session.id, "agent_message_chunk", message.content);
+        }
+    }, signal);
+}
+
+async function runToolStep(
+    {lookupTool, log}: TurnDependencies,
+    session: Session,
+    client: acp.AgentContext,
+    tracker: FileChangeTracker,
+    call: OllamaToolCall,
+    resultLimit: number
+): Promise<void> {
+    const id = randomUUID();
+    const {name, arguments: args} = call.function;
+    const tool = lookupTool(name);
+    await emitUpdate(client, session.id, {
+        sessionUpdate: "tool_call",
+        toolCallId: id,
+        title: name,
+        kind: tool?.kind ?? "execute",
+        status: "in_progress",
+        rawInput: args
+    });
+
+    let result: string;
+    try {
+        log("tool_call", session.id, name, JSON.stringify(args).slice(0, 300));
+        result = await invokeTool(tool, name, {session, client, args, tracker});
+    } catch (error) {
+        result = `Tool error: ${error instanceof Error ? error.message : String(error)}`;
+        log("tool_error", session.id, name, result);
+    }
+    if (result.length > resultLimit) {
+        result = result.slice(0, resultLimit) + "\n[Output truncated. Request a smaller range or narrow the query.]";
+    }
+    log("tool_result", session.id, name, result.slice(0, 300));
+
+    await emitUpdate(client, session.id, {
+        sessionUpdate: "tool_call_update",
+        toolCallId: id,
+        status: result.startsWith("Error:") || result.startsWith("Tool error:") || result.startsWith("DENIED") ? "failed" : "completed",
+        content: [{type: "content", content: {type: "text", text: result.slice(0, 12000)}}]
+    });
+
+    session.messages.push({
+        role: "tool",
+        tool_name: name,
+        content: result
+    });
+}
+
+async function runSteps(
+    deps: TurnDependencies, session: Session, client: acp.AgentContext, tracker: FileChangeTracker
+): Promise<acp.StopReason> {
+    const {ollama, log, emitConfigUpdate} = deps;
+    const maxSteps = Number(process.env.MAX_AGENT_STEPS ?? 200);
+    let retries = 0;
+    for (let step = 0; step < maxSteps; step++) {
+        if (session.abort?.signal.aborted) return "cancelled";
+
+        let response: OllamaResponse;
+        try {
+            response = await requestModelStep(deps, session, client);
+        } catch (err) {
+            if (session.abort?.signal.aborted) return "cancelled";
+            const msg = err instanceof Error ? err.message : String(err);
+            log("ollama.chat error", session.id, msg);
+            if (retries < MAX_RETRIES && /fetch failed|terminated|Incomplete Ollama stream|idle timeout|failed: 50[234]/i.test(msg)) {
+                retries++;
+                await emitText(client, session.id, "agent_thought_chunk", "Ollama was interrupted. Retrying the current step.");
+                continue;
+            }
+            const health = ollama.getHealth();
+            const errorText = health.ok
+                ? `[Ollama error] ${msg}`
+                : `[Ollama error] ${msg}\nOllama server ${health.url} is unreachable. Start Ollama, then open the agent's Connection setting and pick "Retry connection" — or just send another message; the agent will retry automatically.`;
+            await emitText(client, session.id, "agent_message_chunk", errorText);
+            if (!health.ok) await emitConfigUpdate(client, session.id);
+            return "end_turn";
+        }
+        const assistant = response.message;
+        session.lastPromptTokens = response.prompt_eval_count;
+        log("ollama response", session.id, "step:", step + 1,
+            "tool_calls:", assistant.tool_calls?.length ?? 0, "content:", assistant.content.slice(0, 200));
+        if (session.abort?.signal.aborted) return "cancelled";
+        if (response.done_reason === "length" || (!assistant.tool_calls?.length && !assistant.content.trim())) {
+            if (retries < MAX_RETRIES) {
+                retries++;
+                if (assistant.content.trim()) session.messages.push({role: "assistant", content: assistant.content});
+                session.messages.push({
+                    role: "user",
+                    content: "Continue the unfinished task from the last result. Use tools as needed and provide a final answer."
+                });
+                continue;
+            }
+            await emitText(client, session.id, "agent_message_chunk", "Ollama repeatedly returned an empty or truncated response. The task is incomplete.");
+            return "max_tokens";
+        }
+        retries = 0;
+        session.messages.push({
+            role: "assistant",
+            content: assistant.content,
+            ...(assistant.tool_calls?.length ? {tool_calls: assistant.tool_calls} : {})
+        });
+
+        const calls = assistant.tool_calls ?? [];
+        if (calls.length === 0) return "end_turn";
+
+        const resultLimit = Math.max(512, Math.floor(ollama.getNumCtx() / calls.length));
+        for (const call of calls) {
+            if (session.abort?.signal.aborted) return "cancelled";
+            await runToolStep(deps, session, client, tracker, call, resultLimit);
+        }
+    }
+
+    await emitText(client, session.id, "agent_message_chunk", `Reached the maximum of ${maxSteps} agent steps. Send another message to continue, or stop if the task is complete.`);
+    return "max_turn_requests";
+}
+
+export function createTurnRunner(deps: TurnDependencies) {
+    return async function runAgentTurn(
+        session: Session, client: acp.AgentContext, userText: string
+    ): Promise<acp.StopReason> {
+        if (!session.messages.length) session.messages.push({role: "system", content: systemPrompt(session)});
+        session.messages.push({role: "user", content: userText});
+
+        const before = snapshotFiles(session.cwd);
+        const tracker: FileChangeTracker = new Map();
+        const heartbeat = startProgressHeartbeat(deps.log, client, session.id);
+        try {
+            return await runSteps(deps, session, client, tracker);
+        } finally {
+            clearInterval(heartbeat);
+            const changes = diffSnapshots(before, snapshotFiles(session.cwd));
+            await emitFileChangesSummary(deps.log, client, session.id, session.cwd, tracker, changes);
+        }
+    };
+}

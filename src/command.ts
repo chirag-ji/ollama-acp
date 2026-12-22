@@ -1,0 +1,72 @@
+import * as acp from "@agentclientprotocol/sdk";
+import {authorize, bounded} from "./requests.js";
+import type {ToolContext} from "./tool-context.js";
+import {execFile} from "node:child_process";
+
+function localExec(command: string, args: string[], cwd: string, signal?: AbortSignal): Promise<string> {
+    return new Promise((resolve) => {
+        const timeoutMs = 120_000;
+        const child = execFile(command, args, {
+            cwd,
+            signal,
+            timeout: timeoutMs,
+            maxBuffer: 5 * 1024 * 1024
+        }, (error, stdout, stderr) => {
+            const exitCode = error ? (error.code ?? 1) : 0;
+            const parts: string[] = [];
+            if (stdout) parts.push(String(stdout));
+            if (stderr) parts.push(String(stderr));
+            const output = parts.join("").trim();
+            if (error && !stdout && !stderr) {
+                resolve(JSON.stringify({exitCode, error: error.message}, null, 2));
+            } else {
+                resolve(JSON.stringify({exitCode, output}, null, 2));
+            }
+        });
+        child.on("error", (e) => {
+            resolve(JSON.stringify({exitCode: -1, error: e.message}, null, 2));
+        });
+    });
+}
+
+export async function runCommand({session, client, args}: ToolContext): Promise<string> {
+    const command = String(args.command);
+    const rawArgs = Array.isArray(args.args) ? args.args.map(String) : [];
+    const cwd = typeof args.cwd === "string" ? args.cwd : session.cwd;
+
+    if (session.mode === "plan") {
+        // Plan mode only permits explicitly read-only commands.
+        const readOnly = /^(git\s+(status|diff|log|show|branch)|rg\b|grep\b|find\b|ls\b|pwd\b|cat\b|head\b|tail\b|sed\b|npm\s+(list|outdated)|pnpm\s+(list|outdated)|yarn\s+(list|outdated)|mvn\s+help:)/i.test(command);
+        if (!readOnly) return "DENIED: command is not read-only in plan mode.";
+    }
+
+    if (session.mode === "agent") {
+        const title = `Run: ${command} ${rawArgs.join(" ")}`;
+        if (!await authorize(session, client, "execute", title)) return "DENIED by user.";
+    }
+
+    const sessionId = session.id;
+    const signal = session.abort?.signal;
+    signal?.throwIfAborted();
+    const terminal = acp.methods.client.terminal;
+    let created;
+    try {
+        created = await bounded(client.request(terminal.create, {
+            sessionId, command, args: rawArgs, cwd, outputByteLimit: 200000
+        }), signal);
+    } catch (err) {
+        signal?.throwIfAborted();
+        if (err instanceof Error && /not available|not supported|must be implemented|method not found/i.test(err.message)) {
+            return localExec(command, rawArgs, cwd, signal);
+        }
+        throw err;
+    }
+    const params = {sessionId, terminalId: created.terminalId};
+    try {
+        const waited = await bounded(client.request<acp.WaitForTerminalExitResponse>(terminal.waitForExit, params), signal);
+        const output = await bounded(client.request<acp.TerminalOutputResponse>(terminal.output, params), signal);
+        return JSON.stringify({...waited, output: output.output}, null, 2);
+    } finally {
+        await bounded(client.request(terminal.release, params), undefined, 5000).catch(() => undefined);
+    }
+}
