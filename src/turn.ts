@@ -1,7 +1,7 @@
 import * as acp from "@agentclientprotocol/sdk";
 import {randomUUID} from "node:crypto";
 import {relative} from "node:path";
-import type {OllamaClient, OllamaResponse, OllamaToolCall} from "./ollama.js";
+import type {OllamaClient, OllamaMessage, OllamaResponse, OllamaToolCall} from "./ollama.js";
 import type {Session} from "./session.js";
 import {invokeTool, type Tool} from "./tool-context.js";
 import {compressContext, shouldCompressMessages} from "./context.js";
@@ -88,15 +88,28 @@ function startProgressHeartbeat(log: Logger, client: acp.AgentContext, sessionId
     return timer;
 }
 
+// Keep repair instructions out of history and preserve completed tool/result pairs.
+function retryMessages(messages: OllamaMessage[], attempt: number): OllamaMessage[] {
+    if (!attempt) return messages;
+    const hint = [
+        "Continue from the last successful tool result. Do not repeat completed work.",
+        "If another action is needed, use one native tool call. Its payload must start with call: followed by the tool name and arguments.",
+        "Keep tool syntax out of ordinary text. If finished, answer normally."
+    ];
+    if (attempt > 1) hint.push("Choose the smallest next step and supply only required arguments.");
+    const [system, ...history] = messages;
+    return [{...system, content: [system.content, ...hint].join("\n")}, ...history];
+}
+
 async function requestModelStep(
-    {ollama, log}: TurnDependencies, session: Session, client: acp.AgentContext
+    {ollama, log}: TurnDependencies, session: Session, client: acp.AgentContext, repairAttempt: number
 ): Promise<OllamaResponse> {
     const signal = session.abort?.signal;
     if (shouldCompressMessages(session.messages, ollama.getNumCtx(), session.lastPromptTokens)) {
         await emitText(client, session.id, "agent_thought_chunk", "Summarizing earlier work to free up context.");
         await compressContext(ollama, session, signal, log);
     }
-    return ollama.chat(session.messages, TOOLS, async ({message}) => {
+    return ollama.chat(retryMessages(session.messages, repairAttempt), TOOLS, async ({message}) => {
         if (message?.thinking) {
             await emitText(client, session.id, "agent_thought_chunk", message.thinking);
         }
@@ -169,16 +182,31 @@ async function runSteps(
     const {ollama, log, emitConfigUpdate} = deps;
     const maxSteps = Number(process.env.MAX_AGENT_STEPS ?? 200);
     let retries = 0;
+    let repairAttempt = 0;
     for (let step = 0; step < maxSteps; step++) {
         if (session.abort?.signal.aborted) return "cancelled";
 
         let response: OllamaResponse;
         try {
-            response = await requestModelStep(deps, session, client);
+            response = await requestModelStep(deps, session, client, repairAttempt);
+            repairAttempt = 0;
         } catch (err) {
             if (session.abort?.signal.aborted) return "cancelled";
             const msg = err instanceof Error ? err.message : String(err);
             log("ollama.chat error", session.id, msg);
+            if (/expected ['"]call:['"] prefix/i.test(msg)) {
+                if (retries >= MAX_RETRIES) {
+                    await emitText(client, session.id, "agent_message_chunk",
+                        "Ollama could not parse the model’s tool call after retries. The task is incomplete. " +
+                        "Try another tool-capable model and ask me to continue from the last successful step.");
+                    return "end_turn";
+                }
+                retries++;
+                repairAttempt++;
+                await emitText(client, session.id, "agent_thought_chunk",
+                    `Ollama rejected a malformed tool call. Retrying this step (${retries}/${MAX_RETRIES}).`);
+                continue;
+            }
             if (retries < MAX_RETRIES && /fetch failed|terminated|Incomplete Ollama stream|idle timeout|failed: 50[234]/i.test(msg)) {
                 retries++;
                 await emitText(client, session.id, "agent_thought_chunk", "Ollama was interrupted. Retrying the current step.");
