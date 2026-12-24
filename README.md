@@ -124,18 +124,22 @@ The **SonarQube Cloud** workflow scans TypeScript code on pushes to `main`, same
 
 Run `npm run test:coverage` locally to build the CLI and generate `coverage/lcov.info` without uploading anything.
 
-## Publishing a release
+## Automatic releases
 
-1. For the first release, keep version `0.1.0`. For later releases, run `npm version patch --no-git-tag-version` or choose the appropriate version bump.
-2. Run `npm run registry:sync` and `npm run release:preview`. Commit the package files and updated registry entry to `main`.
-3. In GitHub Actions, select **Publish to npm** and run it on `main`. The default run tests the installed CLI and previews publication. Download the package and registry entry from the workflow artifacts.
-4. To publish, run the workflow on `main` with the publish checkbox selected. Configure the repository secret `NPM_TOKEN` with npm publish access for the first release. For subsequent releases, configure [npm trusted publishing](https://docs.npmjs.com/trusted-publishers/) for `chirag-ji/ollama-acp` and `publish.yml` to use GitHub OIDC and remove the token.
+The **Publish to npm** workflow runs on every push to `main`, including merges and direct pushes by anyone who can bypass branch protection. Require pull requests in the branch rules if only merges should trigger a release. The workflow never pushes back to `main`.
 
-For a local release, sign in with `npm login` and run `npm run release:public` from a clean checkout after `npm ci`. This publishes to public npm. Choose one publication method per version.
+### One-time setup
 
-### ACP directory listing
+1. In [npm package settings](https://www.npmjs.com/package/ollama-acp/access), configure [trusted publishing](https://docs.npmjs.com/trusted-publishers/) for GitHub Actions. Use owner `chirag-ji`, repository `ollama-acp`, workflow filename `publish.yml`, and no environment. This uses GitHub OIDC. The workflow also supports an existing `NPM_TOKEN` secret with unattended publish permission.
+2. Keep the GitHub fork `chirag-ji/registry`. Add `ACP_REGISTRY_TOKEN` under [Actions secrets](https://github.com/chirag-ji/ollama-acp/settings/secrets/actions). Use a token that can write to the fork and open and edit pull requests on `agentclientprotocol/registry` as `chirag-ji`. A classic token with [public_repo](https://docs.github.com/en/apps/oauth-apps/building-oauth-apps/scopes-for-oauth-apps) can do this but grants broad access to public repositories. The built-in workflow token is scoped to this project.
+3. Protect the workflow and release scripts with code review. The registry credential is provided only to the registry step after npm verification.
 
-After the package is available on npm, submit the contents of `registry/ollama-acp/` under `ollama-acp/` at the root of the [ACP registry](https://github.com/agentclientprotocol/registry/blob/main/CONTRIBUTING.md) in a pull request. Update the pinned package version there for later releases.
+### Release behavior
+
+- The workflow queues releases and chooses the next patch after npm's `latest`. To release a higher minor or major version, set it in a PR using `npm version <version> --no-git-tag-version` and run `npm run registry:sync`. Routine patch versions are applied only to the temporary checkout. The versions on `main` can lag behind npm.
+- It builds, type-checks, runs tests, installs the packaged CLI, and publishes the tested tarball. The package records the source SHA as `releaseCommit`. Rerunning a published commit checks the existing release. An older commit cannot supersede a newer release.
+- After the public npm download matches the tested tarball, the workflow updates the open Ollama Agent registry PR, preserving other manifest edits. If none is open, it creates a PR from the fork unless upstream already has that version or a newer one. Registry maintainers control merging.
+- If only registry sync fails, fix the credentials or conflict and use **Re-run failed jobs**. If npm is still processing a release, wait until it is public before retrying. To preview a release manually, use **Run workflow** with the publish checkbox cleared.
 
 ## Architecture
 

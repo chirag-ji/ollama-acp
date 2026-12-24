@@ -1,10 +1,12 @@
 name: Publish to npm
 
 on:
+  push:
+    branches: [main]
   workflow_dispatch:
     inputs:
       publish:
-        description: Publish the tested package publicly to npm
+        description: Publish to npm and sync the ACP registry (main only)
         type: boolean
         required: true
         default: false
@@ -14,20 +16,26 @@ permissions:
 
 concurrency:
   group: npm-release
-  cancel-in-progress: false
+  queue: max
 
 jobs:
   package:
     runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.release.outputs.version }}
     steps:
       - uses: actions/checkout@v4
         with:
+          fetch-depth: 0
           persist-credentials: false
       - uses: actions/setup-node@v4
         with:
           node-version: 24
           cache: npm
       - run: npm ci
+      - name: Select release version in the temporary checkout
+        id: release
+        run: node scripts/release.mjs prepare
       - run: npm run release:check
       - run: npm pack
       - name: Verify the installed CLI
@@ -49,12 +57,15 @@ jobs:
 
   publish:
     needs: package
-    if: inputs.publish && github.ref == 'refs/heads/main'
+    if: github.repository == 'chirag-ji/ollama-acp' && github.ref == 'refs/heads/main' && (github.event_name == 'push' || inputs.publish)
     runs-on: ubuntu-latest
     permissions:
       contents: read
       id-token: write
     steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: actions/download-artifact@v4
         with:
           name: npm-package
@@ -62,7 +73,28 @@ jobs:
         with:
           node-version: 24
           registry-url: https://registry.npmjs.org/
-      - name: Publish the tested tarball
-        run: npm publish ./ollama-acp-*.tgz --access public --ignore-scripts
+      - name: Publish and verify the tested tarball
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+          VERSION: ${{ needs.package.outputs.version }}
+        run: node scripts/release.mjs publish "$VERSION"
+
+  registry:
+    needs: [package, publish]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - uses: actions/download-artifact@v4
+        with:
+          name: acp-registry-entry
+          path: registry/ollama-acp
+      - name: Create or update the registry pull request
+        env:
+          ACP_REGISTRY_TOKEN: ${{ secrets.ACP_REGISTRY_TOKEN }}
+          VERSION: ${{ needs.package.outputs.version }}
+        run: node scripts/registry-pr.mjs "$VERSION"
