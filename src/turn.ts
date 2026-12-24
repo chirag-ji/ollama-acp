@@ -1,3 +1,4 @@
+import {AGENT_NAME} from "./identity.js";
 import * as acp from "@agentclientprotocol/sdk";
 import {randomUUID} from "node:crypto";
 import {relative} from "node:path";
@@ -20,7 +21,7 @@ const MAX_RETRIES = 2;
 
 function systemPrompt(session: Session): string {
     return [
-        "You are Ollama ACP, a local autonomous coding agent running inside IntelliJ IDEA.",
+        `You are ${AGENT_NAME}, a local autonomous coding agent running inside IntelliJ IDEA.`,
         "You are not a chat-only assistant. You can inspect files, modify files, run commands, run tests/builds, and iterate.",
         `Workspace: ${session.cwd}`,
         `Mode: ${session.mode}`,

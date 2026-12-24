@@ -1,4 +1,4 @@
-# <img src="./registry/ollama-acp/icon.svg" alt="" width="32" height="32"> Ollama ACP Agent
+# <img src="./registry/ollama-acp/icon.svg" alt="" width="32" height="32"> Ollama Agent
 
 A local, ACP-native coding agent for IntelliJ IDEA / JetBrains AI Assistant backed by Ollama.
 
@@ -26,7 +26,7 @@ Ollama's local API does not require authentication. For remote/authenticated ser
 
 ## Install from npm
 
-After the first public npm release, run the agent with `npx` or install it globally with `npm install -g ollama-acp`.
+Run Ollama Agent with `npx` or install it globally with `npm install -g ollama-acp`.
 
 ```bash
 npx ollama-acp
@@ -134,7 +134,7 @@ IntelliJ IDEA / AI Assistant
         |
         | ACP / JSON-RPC over stdio
         v
-ollama-acp
+Ollama Agent (ollama-acp)
         |
         +-- ACP session + permission + tool-call updates
         |

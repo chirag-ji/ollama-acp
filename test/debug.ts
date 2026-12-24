@@ -1,8 +1,9 @@
+import {AGENT_NAME} from "../src/identity.js";
 import { spawn } from "node:child_process";
 import { OllamaClient } from "../src/ollama.js";
 
 async function main() {
-  console.log("=== Ollama ACP debug ===");
+  console.log(`=== ${AGENT_NAME} debug ===`);
   const ollama = new OllamaClient();
 
   console.log("1. Ollama health...");

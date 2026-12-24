@@ -89,8 +89,8 @@ describe("textFromPrompt", () => {
 });
 
 describe("renamed project identity", () => {
-    it("uses ollama-acp as the agent name", () => {
-        expect(AGENT_NAME).toBe("ollama-acp");
+    it("uses Ollama Agent as the display name", () => {
+        expect(AGENT_NAME).toBe("Ollama Agent");
     });
 
     it("stores config under the .ollama-acp directory", () => {
@@ -178,6 +178,11 @@ describe("ACP", () => {
         expect(x.result).toBeTruthy();
         expect(x.result.protocolVersion).toBe(1);
         expect(x.result.agentCapabilities).toBeTruthy();
+        expect(x.result.agentInfo).toEqual({
+            name: "ollama-acp",
+            title: "Ollama Agent",
+            version: JSON.parse(readFileSync("package.json", "utf8")).version
+        });
     });
 
     it("declares a terminal auth method for the registry", async () => {
@@ -300,6 +305,7 @@ describe("process lifecycle and termination detection", () => {
     it("--status reports nothing recorded on a fresh config", async () => {
         const home = mkdtempSync(join(tmpdir(), "acp-life-"));
         const out = await runStatus(home);
+        expect(out).toContain("Ollama Agent status");
         expect(out).toContain("No agent instance has been recorded yet.");
         expect(out).toContain(CONFIG_DIR_NAME);
     });

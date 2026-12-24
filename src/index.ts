@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 import * as acp from "@agentclientprotocol/sdk";
 import {ndJsonStream} from "@agentclientprotocol/sdk";
+import {AGENT_NAME, AGENT_VERSION, PACKAGE_NAME} from "./identity.js";
 import {OllamaClient} from "./ollama.js";
 import {randomUUID} from "node:crypto";
 import {realpathSync, readFileSync, writeFileSync, existsSync, mkdirSync, appendFileSync} from "node:fs";
@@ -23,7 +24,7 @@ export {snapshotFiles, diffSnapshots, mergeFileChanges} from "./workspace.js";
 export {compressMessages, estimateMessagesTokens, shouldCompressMessages} from "./context.js";
 export {readWorkspaceFile, writeWorkspaceFile} from "./file-tools.js";
 
-export const AGENT_NAME = "ollama-acp";
+export {AGENT_NAME};
 export const CONFIG_DIR_NAME = ".ollama-acp";
 
 const CONFIG_DIR = join(homedir(), CONFIG_DIR_NAME);
@@ -414,7 +415,7 @@ async function applySetup(url: string, apiKey: string): Promise<void> {
 }
 
 async function runSetup(): Promise<void> {
-    process.stderr.write("\n=== Ollama ACP — Setup ===\n\n");
+    process.stderr.write(`\n=== ${AGENT_NAME} — Setup ===\n\n`);
 
     if (process.stdin.isTTY) {
         const rl = readline.createInterface({input: process.stdin, output: process.stderr});
@@ -518,18 +519,18 @@ function printStatus(): void {
 }
 
 function printHelp(): void {
-    console.log(`Ollama ACP — local coding agent for JetBrains IDEs backed by Ollama.
+    console.log(`${AGENT_NAME} — local coding agent for JetBrains IDEs backed by Ollama.
 
 Usage:
-  ${AGENT_NAME}                 Start the ACP agent (talks ACP JSON-RPC over stdin/stdout).
-  ${AGENT_NAME} --setup         Run interactive setup to configure the Ollama server URL and optional API key.
-  ${AGENT_NAME} --status        Show whether the agent is running and how the previous run ended (clean vs killed/crashed).
-  ${AGENT_NAME} --help          Show this help.
+  ${PACKAGE_NAME}                 Start the ACP agent (talks ACP JSON-RPC over stdin/stdout).
+  ${PACKAGE_NAME} --setup         Run interactive setup to configure the Ollama server URL and optional API key.
+  ${PACKAGE_NAME} --status        Show whether the agent is running and how the previous run ended (clean vs killed/crashed).
+  ${PACKAGE_NAME} --help          Show this help.
 
 Termination / crash detection:
   - SIGTERM, SIGINT, SIGHUP are logged and recorded as an "unclean" exit.
   - SIGKILL (kill -9) and crashes cannot be caught; the next run detects the missing clean exit and reports it in the log and on stderr.
-  - Run '${AGENT_NAME} --status' anytime to see the last recorded run and its exit state.
+  - Run '${PACKAGE_NAME} --status' anytime to see the last recorded run and its exit state.
 
 State:
   Config: ${CONFIG_DIR}
@@ -544,13 +545,14 @@ app.onRequest("initialize", (ctx) => {
     clientName = ctx.params?.clientInfo?.name ?? "unknown";
     return {
         protocolVersion: acp.PROTOCOL_VERSION,
+        agentInfo: {name: PACKAGE_NAME, title: AGENT_NAME, version: AGENT_VERSION},
         agentCapabilities: {
             loadSession: false,
             promptCapabilities: {image: false, audio: false, embeddedContext: true}
         },
         authMethods: [{
             id: "ollama-acp-setup",
-            name: "Set up Ollama connection",
+            name: `Set up ${AGENT_NAME}`,
             description: "Run an interactive setup to configure the Ollama server URL and an optional API key for authenticated/remote servers.",
             type: "terminal",
             args: ["--setup"]
@@ -577,7 +579,7 @@ function connectionConfigOption(): acp.SessionConfigOption | undefined {
         category: "_connection",
         currentValue: "offline",
         options: [
-            {value: "offline", name: "⚠ Ollama ACP offline"},
+            {value: "offline", name: `⚠ ${AGENT_NAME} offline`},
             {value: "retry_now", name: "Retry connection"}
         ]
     };
