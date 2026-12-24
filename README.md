@@ -114,6 +114,16 @@ Live agent settings appear in the IDE's agent configuration panel as ACP config 
 
 The context size stays in sync with the selected model in real time. On every session, model switch, or connection retry, the agent reads the model's maximum context length (`context_length` from Ollama's `/api/show`, reported in `_meta.maxContext`), hides options above that limit, and automatically clamps the active context size down to the model's max — so a small model is never asked to run an oversized context window.
 
+## SonarQube Cloud
+
+The **SonarQube Cloud** workflow scans TypeScript code on pushes to `main`, same-repository pull requests and manual runs. Fork pull requests skip the job. Without a token, the workflow posts a setup notice and skips analysis.
+
+1. [Import the GitHub repository](https://docs.sonarsource.com/sonarqube-cloud/getting-started/github) as a public project in the `chirag-ji` organization on `https://sonarcloud.io`. Confirm the project key is `chirag-ji_ollama-acp` or update `sonar-project.properties` to match the assigned key.
+2. Under **Administration → Analysis Method**, disable automatic analysis and select GitHub Actions. Store the analysis token as the GitHub Actions repository secret `SONAR_TOKEN`.
+3. Run **Actions → SonarQube Cloud → Run workflow** on `main` and check the [project dashboard](https://sonarcloud.io/project/overview?id=chirag-ji_ollama-acp).
+
+Run `npm run test:coverage` locally to build the CLI and generate `coverage/lcov.info` without uploading anything.
+
 ## Publishing a release
 
 1. For the first release, keep version `0.1.0`. For later releases, run `npm version patch --no-git-tag-version` or choose the appropriate version bump.
