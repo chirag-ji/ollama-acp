@@ -1,6 +1,6 @@
 import {describe, expect, it, vi} from "vitest";
 import {readFileSync} from "node:fs";
-import {nextVersion} from "../scripts/release.mjs";
+import {releaseVersion} from "../scripts/release.mjs";
 import {syncRegistry} from "../scripts/registry-pr.mjs";
 
 const agent = JSON.parse(readFileSync("registry/ollama-acp/agent.json", "utf8"));
@@ -16,11 +16,21 @@ const pr = {
 const old = {...agent, version: "0.0.1", distribution: {npx: {package: "ollama-acp@0.0.1"}}};
 const file = value => ({sha: "file", content: Buffer.from(JSON.stringify(value)).toString("base64")});
 
-it("bumps from npm, honors a higher committed version, and rejects prereleases", () => {
-    expect(nextVersion("0.1.2", "0.1.9")).toBe("0.1.10");
-    expect(nextVersion("1.2.3", "1.2.3")).toBe("1.2.4");
-    expect(nextVersion("1.0.0", "0.9.9")).toBe("1.0.0");
-    expect(() => nextVersion("1.0.0-beta", "0.9.9")).toThrow();
+describe("GitHub release tags", () => {
+    const latest = {version: "0.1.9", releaseCommit: "previous"};
+
+    it.each(["v1.2.3", "1.2.3"])("uses the exact version from %s", tag => {
+        expect(releaseVersion(tag, latest, "current")).toBe("1.2.3");
+    });
+
+    it.each(["v0.1.8", "v1.0.0-beta", "v01.2.3", "main", "v1.2"])("rejects %s", tag => {
+        expect(() => releaseVersion(tag, latest, "current")).toThrow();
+    });
+
+    it("allows retries of the same version only for the same commit", () => {
+        expect(releaseVersion("v0.1.9", latest, "previous")).toBe("0.1.9");
+        expect(() => releaseVersion("v0.1.9", latest, "current")).toThrow("different commit");
+    });
 });
 
 describe("registry synchronization", () => {

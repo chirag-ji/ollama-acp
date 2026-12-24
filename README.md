@@ -126,7 +126,7 @@ Run `npm run test:coverage` locally to build the CLI and generate `coverage/lcov
 
 ## Automatic releases
 
-The **Publish to npm** workflow runs on every push to `main`, including merges and direct pushes by anyone who can bypass branch protection. Require pull requests in the branch rules if only merges should trigger a release. The workflow never pushes back to `main`.
+The **Publish to npm** workflow runs when you publish a stable GitHub Release. Merging into `main`, pushing a tag, saving a draft, or publishing a pre-release does not publish to npm.
 
 ### One-time setup
 
@@ -136,10 +136,11 @@ The **Publish to npm** workflow runs on every push to `main`, including merges a
 
 ### Release behavior
 
-- The workflow queues releases and chooses the next patch after npm's `latest`. To release a higher minor or major version, set it in a PR using `npm version <version> --no-git-tag-version` and run `npm run registry:sync`. Routine patch versions are applied only to the temporary checkout. The versions on `main` can lag behind npm.
-- It builds, type-checks, runs tests, installs the packaged CLI, and publishes the tested tarball. The package records the source SHA as `releaseCommit`. Rerunning a published commit checks the existing release. An older commit cannot supersede a newer release.
+- After CI passes, open [New release](https://github.com/chirag-ji/ollama-acp/releases/new), target `main`, and create a tag such as `v0.1.3` above npm's current version. Leave **Set as a pre-release** unchecked and click **Publish release**.
+- The workflow uses the tag version (`v0.1.3` or `0.1.3` becomes `0.1.3`) for npm and the ACP registry. It updates version files only in the temporary checkout.
+- It builds, type-checks, runs tests, installs the packaged CLI, and publishes the tested tarball. The package records the source SHA as `releaseCommit`. Rerunning the same release checks the existing release. An older commit cannot supersede a newer release.
 - After the public npm download matches the tested tarball, the workflow updates the open Ollama Agent registry PR, preserving other manifest edits. If none is open, it creates a PR from the fork unless upstream already has that version or a newer one. Registry maintainers control merging.
-- If only registry sync fails, fix the credentials or conflict and use **Re-run failed jobs**. If npm is still processing a release, wait until it is public before retrying. To preview a release manually, use **Run workflow** with the publish checkbox cleared.
+- If only registry sync fails, fix the credentials or conflict and use **Re-run failed jobs**. If npm is still processing a release, wait until it is public before retrying. To preview packaging locally, run `npm run release:preview`.
 
 ## Architecture
 

@@ -1,15 +1,8 @@
 name: Publish to npm
 
 on:
-  push:
-    branches: [main]
-  workflow_dispatch:
-    inputs:
-      publish:
-        description: Publish to npm and sync the ACP registry (main only)
-        type: boolean
-        required: true
-        default: false
+  release:
+    types: [published]
 
 permissions:
   contents: read
@@ -20,6 +13,7 @@ concurrency:
 
 jobs:
   package:
+    if: github.repository == 'chirag-ji/ollama-acp' && !github.event.release.prerelease
     runs-on: ubuntu-latest
     outputs:
       version: ${{ steps.release.outputs.version }}
@@ -33,7 +27,7 @@ jobs:
           node-version: 24
           cache: npm
       - run: npm ci
-      - name: Select release version in the temporary checkout
+      - name: Apply the GitHub release tag to the temporary checkout
         id: release
         run: node scripts/release.mjs prepare
       - run: npm run release:check
@@ -57,7 +51,6 @@ jobs:
 
   publish:
     needs: package
-    if: github.repository == 'chirag-ji/ollama-acp' && github.ref == 'refs/heads/main' && (github.event_name == 'push' || inputs.publish)
     runs-on: ubuntu-latest
     permissions:
       contents: read

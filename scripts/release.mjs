@@ -17,10 +17,15 @@ export function compare(a, b) {
     return left[0] - right[0] || left[1] - right[1] || left[2] - right[2];
 }
 
-export function nextVersion(local, latest) {
-    if (compare(local, latest) > 0) return local;
-    const [major, minor, patch] = parts(latest);
-    return `${major}.${minor}.${patch + 1}`;
+export function releaseVersion(tag, latest, sha) {
+    const version = tag.replace(/^v/, "");
+    const order = compare(version, latest.version);
+    if (parts(version).join(".") !== version) throw new Error("Invalid release tag");
+    if (order < 0) throw new Error("A newer release is already live");
+    if (order === 0 && latest.releaseCommit !== sha) {
+        throw new Error("This version was published from a different commit");
+    }
+    return version;
 }
 
 export async function latestPackage() {
@@ -30,25 +35,25 @@ export async function latestPackage() {
 }
 
 async function prepare() {
-    const {GITHUB_SHA: sha, GITHUB_OUTPUT: output} = process.env;
-    if (!sha || !output) throw new Error("Release preparation requires a GitHub Actions checkout");
+    const {GITHUB_SHA: sha, GITHUB_OUTPUT: output, GITHUB_REF_NAME: tag} = process.env;
+    if (!sha || !output || !tag || process.env.GITHUB_REF_TYPE !== "tag") throw new Error("Release preparation requires a GitHub Actions checkout");
     const latest = await latestPackage();
+    const version = releaseVersion(tag, latest, sha);
     const pkg = JSON.parse(readFileSync("package.json", "utf8"));
     const published = latest.releaseCommit;
-    if (published && published !== sha && process.env.GITHUB_REF === "refs/heads/main") {
+    if (published && published !== sha) {
         if (!/^[a-f0-9]{40}$/.test(published)) throw new Error("Invalid published commit");
         // A delayed job or old rerun must not publish older code over a newer release.
         execFileSync("git", ["merge-base", "--is-ancestor", published, sha]);
     }
-    const alreadyPublished = published === sha;
-    const version = alreadyPublished ? latest.version : nextVersion(pkg.version, latest.version);
+
     if (version !== pkg.version) {
         execFileSync("npm", ["version", version, "--no-git-tag-version", "--ignore-scripts"], {stdio: "inherit"});
     }
     execFileSync("npm", ["pkg", "set", `releaseCommit=${sha}`]);
     execFileSync(process.execPath, ["scripts/registry.mjs", "--sync"]);
     appendFileSync(output, `version=${version}\n`);
-    console.log(`ollama-acp@${version} for ${sha}${alreadyPublished ? " (already published)" : ""}`);
+    console.log(`ollama-acp@${version} for ${sha}${latest.version === version ? " (already published)" : ""}`);
 }
 
 async function publish(version) {
