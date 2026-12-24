@@ -124,3 +124,84 @@ describe("file tool requests", () => {
         expect(request).toHaveBeenCalledTimes(1);
     });
 });
+
+describe("Ollama tool parser recovery", () => {
+    const error = JSON.stringify({error: "expected 'call:' prefix"});
+    const call = {function: {name: "write_file", arguments: {path: "result.txt", content: "ok"}}};
+
+    function setup(responses: Response[]) {
+        const fetchMock = vi.fn(async (_url: string, _init: RequestInit) => {
+            const response = responses.shift();
+            if (!response) throw new Error("Unexpected extra retry");
+            return response;
+        });
+        vi.stubGlobal("fetch", fetchMock);
+        const request = vi.fn(async () => ({}));
+        const notify = vi.fn();
+        const client = {request, notify} as unknown as AgentContext;
+        const cwd = mkdtempSync(join(tmpdir(), "acp-parser-"));
+        const run = runAgentTurn({
+            id: "test", cwd, mode: "agent", messages: [],
+            permissionMode: {edit: "allow", execute: "prompt"}
+        }, client, "Write result.txt").finally(() => rmSync(cwd, {recursive: true, force: true}));
+        return {run, request, notify, fetchMock};
+    }
+
+    it("recovers from streamed and HTTP errors without replaying writes or executing partial calls", async () => {
+        const {run, request, fetchMock} = setup([
+            new Response(JSON.stringify({message: {tool_calls: [call]}, done: true})),
+            new Response(JSON.stringify({message: {tool_calls: [call]}, done: false}) + "\n" + error),
+            new Response(error, {status: 500}),
+            new Response(JSON.stringify({message: {content: "Finished"}, done: true}))
+        ]);
+        expect(await run).toBe("end_turn");
+        expect(request).toHaveBeenCalledTimes(1);
+        expect(fetchMock).toHaveBeenCalledTimes(4);
+        const bodies = fetchMock.mock.calls.map(([, init]) => JSON.parse(String(init.body)));
+        for (const retry of bodies.slice(2)) {
+            expect(retry.messages[0].content).toContain("call:");
+            expect(retry.messages.slice(1)).toEqual(bodies[1].messages.slice(1));
+            expect(retry.messages.at(-1).role).toBe("tool");
+            expect(retry.tools).toEqual(bodies[1].tools);
+        }
+    });
+
+    const invalidArguments = JSON.stringify({
+        error: 'invalid arguments in call to tool "edit_file": invalid character \'"\' after object key:value pair\nrepair failed to produce valid JSON arguments'
+    });
+
+    it("regenerates invalid JSON arguments and runs only the corrected edit", async () => {
+        const edit = {function: {name: "edit_file", arguments: {
+            path: "result.txt", old_string: 'say("old")', new_string: 'say("new")'
+        }}};
+        const {run, request, fetchMock} = setup([
+            new Response(invalidArguments, {status: 500}),
+            new Response(JSON.stringify({message: {tool_calls: [call]}, done: false}) + "\n" + invalidArguments),
+            new Response(JSON.stringify({message: {tool_calls: [edit]}, done: true})),
+            new Response(JSON.stringify({message: {content: "Finished"}, done: true}))
+        ]);
+        request.mockResolvedValueOnce({content: 'say("old")'});
+        expect(await run).toBe("end_turn");
+        expect(request).toHaveBeenCalledTimes(2);
+        expect(request).toHaveBeenLastCalledWith("fs/write_text_file", expect.objectContaining({content: 'say("new")'}));
+        const bodies = fetchMock.mock.calls.map(([, init]) => JSON.parse(String(init.body)));
+        for (const retry of bodies.slice(1, 3)) {
+            expect(retry.messages[0].content).toContain("JSON");
+            expect(retry.messages.slice(1)).toEqual(bodies[0].messages.slice(1));
+        }
+        expect(bodies[3].messages[0]).toEqual(bodies[0].messages[0]);
+    });
+
+    it.each([error, invalidArguments])("stops after two unsuccessful retries for %s", async failure => {
+        const {run, notify, fetchMock} = setup(Array.from({length: 3}, () => new Response(failure, {status: 500})));
+        await run;
+        expect(fetchMock).toHaveBeenCalledTimes(3);
+        expect(JSON.stringify(notify.mock.calls)).toContain("task is incomplete");
+    });
+
+    it("does not retry unrelated server errors", async () => {
+        const {run, fetchMock} = setup([new Response("unrelated error", {status: 500})]);
+        await run;
+        expect(fetchMock).toHaveBeenCalledTimes(1);
+    });
+});
