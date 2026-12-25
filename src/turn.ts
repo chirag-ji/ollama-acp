@@ -22,7 +22,7 @@ const MAX_RETRIES = 2;
 
 function systemPrompt(session: Session): string {
     return [
-        `You are ${AGENT_NAME}, a local autonomous coding agent running inside IntelliJ IDEA.`,
+        `You are ${AGENT_NAME}, a local autonomous coding agent connected to an ACP client.`,
         "You are not a chat-only assistant. You can inspect files, modify files, run commands, run tests/builds, and iterate.",
         `Workspace: ${session.cwd}`,
         `Mode: ${session.mode}`,

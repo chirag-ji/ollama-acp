@@ -88,18 +88,13 @@ describe("textFromPrompt", () => {
     });
 });
 
-describe("renamed project identity", () => {
+describe("project identity", () => {
     it("uses Ollama Agent as the display name", () => {
         expect(AGENT_NAME).toBe("Ollama Agent");
     });
 
     it("stores config under the .ollama-acp directory", () => {
         expect(CONFIG_DIR_NAME).toBe(".ollama-acp");
-    });
-
-    it("does not reference the old project name", () => {
-        expect(AGENT_NAME).not.toContain("intellij");
-        expect(CONFIG_DIR_NAME).not.toContain("intellij");
     });
 });
 
