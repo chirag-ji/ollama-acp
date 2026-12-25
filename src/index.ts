@@ -346,7 +346,7 @@ async function removeUrl({client, session, args}: ToolContext): Promise<string> 
     return `Removed ${url}. Active URL: ${newActive}. Remaining URLs: ${updated.join(", ")}`;
 }
 
-async function listUrls(): Promise<string> {
+function listUrls(): string {
     const urls = currentUrls();
     const active = currentActiveUrl();
     const lines = urls.map(u => u === active ? `${u} (active)` : u);
@@ -392,7 +392,7 @@ export const runAgentTurn = createTurnRunner({ollama, lookupTool, emitConfigUpda
 
 const app = acp.agent({name: AGENT_NAME});
 
-async function applySetup(url: string, apiKey: string): Promise<void> {
+function applySetup(url: string, apiKey: string): void {
     const state = loadState();
     const normalized = normalizeUrl(url) || DEFAULT_URL;
     const urls = state.urls && state.urls.length > 0 ? state.urls : [DEFAULT_URL];
@@ -424,7 +424,7 @@ async function runSetup(): Promise<void> {
             const question = (q: string): Promise<string> => new Promise(resolve => rl.question(q, resolve));
             const url = await question(`Ollama server URL [${DEFAULT_URL}]: `);
             const apiKey = await question("API key (leave empty for local Ollama, no auth): ");
-            await applySetup(url, apiKey);
+            applySetup(url, apiKey);
         } finally {
             rl.close();
         }
@@ -437,7 +437,7 @@ async function runSetup(): Promise<void> {
     const lines = input.split("\n");
     const url = lines[0]?.trim() ?? "";
     const apiKey = lines[1]?.trim() ?? "";
-    await applySetup(url, apiKey);
+    applySetup(url, apiKey);
 }
 
 let shutdownStatus: "clean" | "unclean" = "clean";
@@ -507,14 +507,13 @@ function printStatus(): void {
         clean: "clean",
         unclean: "unclean"
     };
-    lines.push(`  Last exit: ${r.lastStatus ? statusText[r.lastStatus] : "unknown"}${r.reason ? ` — ${r.reason}` : ""}`);
+    const reason = r.reason ? ` — ${r.reason}` : "";
+    lines.push(`  Last exit: ${r.lastStatus ? statusText[r.lastStatus] : "unknown"}${reason}`);
     if (r.endedAt) lines.push(`  Ended: ${r.endedAt}`);
-    lines.push(`  Config dir: ${CONFIG_DIR}`);
-    lines.push(`  Log file: ${LOG_FILE}`);
+    lines.push(`  Config dir: ${CONFIG_DIR}`, `  Log file: ${LOG_FILE}`);
     const lastLogs = readLastLogLines(5);
     if (lastLogs.length) {
-        lines.push("  Last log lines:");
-        lines.push(...lastLogs.map(l => `    ${l}`));
+        lines.push("  Last log lines:", ...lastLogs.map(l => `    ${l}`));
     }
     console.log(lines.join("\n"));
 }
@@ -573,11 +572,12 @@ function currentActiveUrl(): string {
 function connectionConfigOption(): acp.SessionConfigOption | undefined {
     const health = ollama.getHealth();
     if (health.ok) return undefined;
+    const detail = health.error ? ` — ${health.error}` : "";
     return {
         id: "ollama_connection",
         type: "select",
         name: "Connection",
-        description: `⚠ Ollama server ${health.url} is unreachable${health.error ? ` — ${health.error}` : ""}. Start Ollama, then pick "Retry connection", or just send another message; the agent will retry automatically.`,
+        description: `⚠ Ollama server ${health.url} is unreachable${detail}. Start Ollama, then pick "Retry connection", or just send another message; the agent will retry automatically.`,
         category: "_connection",
         currentValue: "offline",
         options: [
@@ -788,49 +788,60 @@ app.onRequest("session/load", ({client, params}) =>
 app.onRequest("session/resume", ({client, params}) =>
     openSession(client, params.cwd, params.sessionId, "resume"));
 
+async function selectUrl(client: acp.AgentContext, sessionId: string, value: string) {
+    const urls = currentUrls();
+    if (value === ADD_URL_OPTION) {
+        const newUrl = await promptForUrl(client, sessionId);
+        if (newUrl) {
+            const updated = urls.includes(newUrl) ? urls : [...urls, newUrl];
+            activateUrl(updated, newUrl);
+            log("set_config_option added url:", newUrl);
+        }
+    } else if (!urls.includes(value)) {
+        throw acp.RequestError.invalidParams(undefined, "Unknown URL. Use add_url to add new URLs.");
+    } else {
+        activateUrl(urls, value);
+    }
+    void probeAndBroadcast(client, sessionId);
+}
+
+async function selectModel(value: string) {
+    ollama.setModel(value);
+    ollama.invalidateCapabilities(value);
+    const thinking = ollama.isThinking();
+    try {
+        const info = await ollama.getModelCapabilities(value);
+        if (thinking && !info.capabilities.includes("thinking")) {
+            ollama.setThinking(false);
+        }
+    } catch {
+    }
+    persistSettings();
+}
+
 app.onRequest("session/set_config_option", async (ctx) => {
-    requireSession(ctx.params.sessionId);
-    if (ctx.params.configId === "ollama_url" && typeof ctx.params.value === "string") {
-        const urls = currentUrls();
-        if (ctx.params.value === ADD_URL_OPTION) {
-            const newUrl = await promptForUrl(ctx.client, ctx.params.sessionId);
-            if (newUrl) {
-                const updated = urls.includes(newUrl) ? urls : [...urls, newUrl];
-                activateUrl(updated, newUrl);
-                log("set_config_option added url:", newUrl);
-            }
-        } else if (!urls.includes(ctx.params.value)) {
-            throw acp.RequestError.invalidParams(undefined, "Unknown URL. Use add_url to add new URLs.");
-        } else {
-            activateUrl(urls, ctx.params.value);
+    const {sessionId, configId, value} = ctx.params;
+    requireSession(sessionId);
+    if (typeof value === "string") {
+        switch (configId) {
+            case "ollama_url":
+                await selectUrl(ctx.client, sessionId, value);
+                break;
+            case "ollama_connection":
+                if (value === "retry_now") await retryConnection();
+                break;
+            case "ollama_model":
+                await selectModel(value);
+                break;
+            case "ollama_thinking":
+                ollama.setThinking(value === "true");
+                persistSettings();
+                break;
+            case "ollama_context_size":
+                ollama.setNumCtx(Number(value));
+                persistSettings();
+                break;
         }
-        void probeAndBroadcast(ctx.client, ctx.params.sessionId);
-    }
-    if (ctx.params.configId === "ollama_connection" && ctx.params.value === "retry_now") {
-        await retryConnection();
-    }
-    if (ctx.params.configId === "ollama_model" && typeof ctx.params.value === "string") {
-        ollama.setModel(ctx.params.value);
-        ollama.invalidateCapabilities(ctx.params.value);
-        const thinking = ollama.isThinking();
-        try {
-            const info = await ollama.getModelCapabilities(ctx.params.value);
-            if (thinking && !info.capabilities.includes("thinking")) {
-                ollama.setThinking(false);
-            }
-        } catch {
-        }
-        persistSettings();
-    }
-    if (ctx.params.configId === "ollama_thinking" && typeof ctx.params.value === "string") {
-        const thinking = ctx.params.value === "true";
-        ollama.setThinking(thinking);
-        persistSettings();
-    }
-    if (ctx.params.configId === "ollama_context_size" && typeof ctx.params.value === "string") {
-        const contextSize = Number(ctx.params.value);
-        ollama.setNumCtx(contextSize);
-        persistSettings();
     }
     const models = await ollama.listModels().catch((err) => {
         log("listModels failed on config change:", err);
@@ -888,10 +899,13 @@ const entry = process.argv[1];
 const isMain = entry && existsSync(entry) && realpathSync(entry) === fileURLToPath(import.meta.url);
 if (isMain) {
     if (argSet.has("--setup")) {
-        runSetup().then(() => process.exit(0)).catch(err => {
+        try {
+            await runSetup();
+            process.exit(0);
+        } catch (err) {
             process.stderr.write(`Setup failed: ${err instanceof Error ? err.message : err}\n`);
             process.exit(1);
-        });
+        }
     } else if (argSet.has("--status")) {
         printStatus();
         process.exit(0);

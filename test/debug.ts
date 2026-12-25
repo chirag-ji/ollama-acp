@@ -38,4 +38,9 @@ async function main() {
   if (lines.length < 2) throw new Error("ACP did not return initialize + session/new responses");
   console.log("4. RESULT: PASS");
 }
-main().catch(e => { console.error("DEBUG FAILED:", e); process.exit(1); });
+try {
+  await main();
+} catch (e) {
+  console.error("DEBUG FAILED:", e);
+  process.exit(1);
+}

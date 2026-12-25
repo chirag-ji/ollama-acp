@@ -394,7 +394,9 @@ describe("OllamaClient auth", () => {
         server = createServer((req, res) => {
             seen.push({path: req.url ?? "", auth: req.headers.authorization});
             res.setHeader("content-type", req.url === "/api/chat" ? "application/x-ndjson" : "application/json");
-            res.end(req.url === "/api/tags" ? "[]" : req.url === "/api/show" ? '{"capabilities":[]}' : '{"message":{"role":"assistant","content":"hi"}}\n{"done":true}\n');
+            if (req.url === "/api/tags") return res.end("[]");
+            if (req.url === "/api/show") return res.end('{"capabilities":[]}');
+            res.end('{"message":{"role":"assistant","content":"hi"}}\n{"done":true}\n');
         });
         await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
         const port = (server.address() as any).port;
@@ -409,7 +411,7 @@ describe("OllamaClient auth", () => {
         } finally {
             await new Promise<void>(resolve => server.close(() => resolve()));
         }
-        expect(seen.length).toBe(3);
+        expect(seen).toHaveLength(3);
         for (const s of seen) {
             expect(s.auth).toBe("Bearer secret-token");
         }
@@ -499,7 +501,7 @@ describe("OllamaClient streaming chat", () => {
             expect(out.message.thinking).toBe("let me think");
             expect(out.message.tool_calls?.[0]?.function.name).toBe("read_file");
             expect(out.prompt_eval_count).toBe(1234);
-            expect(seen.length).toBe(2);
+            expect(seen).toHaveLength(2);
         } finally {
             await new Promise<void>(r => server.close(() => r()));
         }

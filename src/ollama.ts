@@ -89,7 +89,7 @@ export class OllamaClient {
     private thinking: boolean;
     private numCtx: number;
     private apiKey?: string;
-    private cachedCapabilities: Map<string, ModelCapabilities> = new Map();
+    private readonly cachedCapabilities: Map<string, ModelCapabilities> = new Map();
     private reachable: boolean = true;
     private lastError?: string;
     private lastCheckedAt?: string;
