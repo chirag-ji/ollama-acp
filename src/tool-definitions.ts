@@ -5,7 +5,7 @@ export const TOOLS = [
         type: "function",
         function: {
             name: "read_file",
-            description: "Read a text file from the IntelliJ workspace. Use absolute paths.",
+            description: "Read a text file from the current workspace. Use absolute paths.",
             parameters: {
                 type: "object",
                 required: ["path"],
@@ -17,7 +17,7 @@ export const TOOLS = [
         type: "function",
         function: {
             name: "write_file",
-            description: "Create or replace a text file in the IntelliJ workspace. Use absolute paths. Prefer edit_file for small changes to existing files.",
+            description: "Create or replace a text file in the current workspace. Use absolute paths. Prefer edit_file for small changes to existing files.",
             parameters: {
                 type: "object",
                 required: ["path", "content"],
@@ -52,7 +52,7 @@ export const TOOLS = [
         type: "function",
         function: {
             name: "run_command",
-            description: "Run a shell command in the IntelliJ workspace. Use for builds, tests, git, grep/rg, package managers, and other development tasks.",
+            description: "Run a shell command in the current workspace. Use for builds, tests, git, grep/rg, package managers, and other development tasks.",
             parameters: {
                 type: "object",
                 required: ["command"],
