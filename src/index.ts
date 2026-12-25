@@ -388,7 +388,7 @@ export async function executeTool(
     return invokeTool(lookupTool(name), name, {session, client, args, tracker});
 }
 
-export const runAgentTurn = createTurnRunner({ollama, lookupTool, emitConfigUpdate, log});
+export const runAgentTurn = createTurnRunner({ollama, lookupTool, emitConfigUpdate, log, checkpoint: saveSession});
 
 const app = acp.agent({name: AGENT_NAME});
 
@@ -593,17 +593,19 @@ async function configOptions(models: string[] = []): Promise<acp.SessionConfigOp
     log("configOptions:", "current:", currentModel, "fromApi:", JSON.stringify(models), "merged:", JSON.stringify(allModels));
 
     let capabilities: string[] = [];
+    let capabilitiesKnown = false;
     let maxContext: number | undefined;
     try {
         const info = await ollama.getModelCapabilities(currentModel);
         capabilities = info.capabilities;
+        capabilitiesKnown = true;
         maxContext = typeof info.maxContext === "number" && info.maxContext > 0 ? info.maxContext : undefined;
     } catch {
     }
 
     const supportsThinking = capabilities.includes("thinking");
 
-    if (!supportsThinking && ollama.isThinking()) {
+    if (capabilitiesKnown && !supportsThinking && ollama.isThinking()) {
         ollama.setThinking(false);
         persistSettings();
     }
@@ -694,6 +696,7 @@ const sessionStore = new SessionStore(join(CONFIG_DIR, "sessions"));
 const historyNotice = "Reconnected without earlier chat history. Please restate any context needed from the previous chat.\n\n";
 
 function saveSession(session: Session) {
+    if (sessions.get(session.id) !== session) return;
     try {
         sessionStore.save(session);
     } catch (error) {
