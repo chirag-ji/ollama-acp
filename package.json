@@ -1,7 +1,7 @@
 {
   "name": "ollama-acp",
   "version": "0.1.2",
-  "description": "A local, ACP-native coding agent for JetBrains IDEs backed by Ollama. It can inspect, edit, and test your code, run shell commands, and iterate until the task is done.",
+  "description": "Ollama Agent connects any IDE or editor that supports the Agent Client Protocol (ACP) to Ollama. It can inspect, edit, and test your code, run shell commands, and iterate until the task is done.",
   "type": "module",
   "bin": {
     "ollama-acp": "dist/index.js"
@@ -42,8 +42,7 @@
     "ollama",
     "ai",
     "coding-agent",
-    "jetbrains",
-    "intellij"
+    "ide"
   ],
   "license": "MIT",
   "author": "Chirag Gupta",

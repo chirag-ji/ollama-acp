@@ -520,7 +520,7 @@ function printStatus(): void {
 }
 
 function printHelp(): void {
-    console.log(`${AGENT_NAME} — local coding agent for JetBrains IDEs backed by Ollama.
+    console.log(`${AGENT_NAME} — local coding agent for ACP clients, powered by Ollama.
 
 Usage:
   ${PACKAGE_NAME}                 Start the ACP agent (talks ACP JSON-RPC over stdin/stdout).
