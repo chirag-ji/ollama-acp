@@ -8,6 +8,8 @@ export type Session = {
     cwd: string;
     mode: Mode;
     messages: OllamaMessage[];
+    transcript?: {prompt: string; answer: string}[];
+    missingHistory?: boolean;
     abort?: AbortController;
     fileCapabilities?: acp.FileSystemCapabilities;
     client?: acp.AgentContext;
