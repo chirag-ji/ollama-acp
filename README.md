@@ -118,6 +118,16 @@ Live agent settings appear in the IDE's agent configuration panel as ACP config 
 
 The context size stays in sync with the selected model in real time. On every session, model switch, or connection retry, the agent reads the model's maximum context length (`context_length` from Ollama's `/api/show`, reported in `_meta.maxContext`), hides options above that limit, and automatically clamps the active context size down to the model's max — so a small model is never asked to run an oversized context window.
 
+## Contributing
+
+Contributions are welcome, from a clearer setup example to a fix for an ACP client you use.
+
+- **Report a bug or suggest a feature.** [Search existing issues](https://github.com/chirag-ji/ollama-acp/issues) or [open a new issue](https://github.com/chirag-ji/ollama-acp/issues/new). For bugs, include your ACP client, Ollama version, model, steps to reproduce, and what you expected to happen. Remove API keys and private workspace content from logs.
+- **Improve the docs.** If you’ve connected an editor to Ollama Agent, share a working configuration or clarify a step that was hard to follow.
+- **Contribute code.** Fork the repository, create a branch from `main`, and add tests for any behavior you change. Run `npm ci --ignore-scripts` followed by `npm run release:check` to build, type-check, and test the agent.
+
+When you’re ready, [open a pull request](https://github.com/chirag-ji/ollama-acp/compare) against `main`. Describe what changed, how you verified it, and link any related issue.
+
 ## Architecture
 
 ```text
