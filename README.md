@@ -77,7 +77,7 @@ OLLAMA_MODEL=qwen3-coder
 MAX_AGENT_STEPS=40
 ```
 
-The agent retries an interrupted model step up to twice. A chat stream times out after three minutes without a chunk. Terminal commands have a two-minute wait limit. Large tool results are shortened before entering the model context.
+The agent retries an interrupted model step up to twice. Three consecutive identical tool failures stop the turn and point you to the last result. A chat stream times out after three minutes without a chunk. Terminal commands have a two-minute wait limit. Large tool results are shortened before entering the model context.
 
 If the IDE reports that file access is unimplemented, the agent can read and write files directly inside the workspace. The existing edit permissions still apply. Direct access skips symlinks and sees only saved file contents.
 
@@ -95,7 +95,7 @@ The exact UI location for adding a custom ACP agent can vary by JetBrains releas
 
 ### Reopening a chat
 
-The agent saves each session locally in `~/.ollama-acp/sessions/` after each turn and mode change. Reopen the chat in the same workspace. ACP `session/load` replays the conversation text, while `session/resume` restores context for clients that already display the chat. Both restore Agent or Plan mode and ask again for tool approvals.
+The agent saves each session locally in `~/.ollama-acp/sessions/` when a prompt starts, before a batch of tool calls, after each result, and when the turn ends or the mode changes. If the IDE closes during a tool call, the agent keeps earlier results and marks unconfirmed calls as interrupted. Ask it to continue when you reopen the chat. It will have instructions to verify uncertain changes before retrying. Reopen the chat in the same workspace. ACP `session/load` replays the conversation text, while `session/resume` restores context for clients that already display the chat. Both restore Agent or Plan mode and ask again for tool approvals.
 
 Session files contain plaintext prompts, replies, and model context, which can include file contents and tool results. To clear a session, stop the agent and delete its JSON file. Earlier versions kept conversations in memory. If a saved chat has no local history, the agent can reconnect but will need you to restate the task.
 

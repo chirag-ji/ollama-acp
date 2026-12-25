@@ -3,7 +3,7 @@ import * as acp from "@agentclientprotocol/sdk";
 import {randomUUID} from "node:crypto";
 import {relative} from "node:path";
 import type {OllamaClient, OllamaMessage, OllamaResponse, OllamaToolCall} from "./ollama.js";
-import type {Session} from "./session.js";
+import {reconcileInterruptedTools, type Session} from "./session.js";
 import {invokeTool, type Tool} from "./tool-context.js";
 import {compressContext, shouldCompressMessages} from "./context.js";
 import {TOOLS} from "./tool-definitions.js";
@@ -15,6 +15,7 @@ type TurnDependencies = {
     lookupTool: (name: string) => Tool | undefined;
     emitConfigUpdate: (client: acp.AgentContext, sessionId: string) => Promise<void>;
     log: Logger;
+    checkpoint?: (session: Session) => void;
 };
 
 const MAX_RETRIES = 2;
@@ -136,13 +137,13 @@ async function requestModelStep(
 }
 
 async function runToolStep(
-    {lookupTool, log}: TurnDependencies,
+    {lookupTool, log, checkpoint}: TurnDependencies,
     session: Session,
     client: acp.AgentContext,
     tracker: FileChangeTracker,
     call: OllamaToolCall,
     resultLimit: number
-): Promise<void> {
+): Promise<string | undefined> {
     const id = randomUUID();
     const {name, arguments: args} = call.function;
     const tool = lookupTool(name);
@@ -157,13 +158,20 @@ async function runToolStep(
 
     const changes: RecordedChange[] = [];
     let result: string;
+    let failed = !tool;
     try {
         log("tool_call", session.id, name, JSON.stringify(args).slice(0, 300));
         result = await invokeTool(tool, name, {
             session, client, args, tracker, toolCallId: id,
             onChange: change => changes.push(change)
         });
+        if (name !== "read_file" && /^(Error:|Tool error:|DENIED)/.test(result)) failed = true;
+        if (name === "run_command" && !failed) {
+            const exit = JSON.parse(result);
+            failed = Boolean(exit.signal || exit.error || (exit.exitCode != null && exit.exitCode !== 0));
+        }
     } catch (error) {
+        failed = true;
         result = `Tool error: ${error instanceof Error ? error.message : String(error)}`;
         log("tool_error", session.id, name, result);
     }
@@ -172,6 +180,9 @@ async function runToolStep(
     }
     log("tool_result", session.id, name, result.slice(0, 300));
 
+    // Save results before notifying the IDE, which may disconnect at any point.
+    session.messages.push({role: "tool", tool_name: name, content: result});
+    checkpoint?.(session);
     const content: acp.ToolCallContent[] = [];
     for (const {path, oldText, newText} of changes) {
         if (newText !== undefined) content.push({type: "diff", path, oldText, newText});
@@ -180,16 +191,12 @@ async function runToolStep(
     await emitUpdate(client, session.id, {
         sessionUpdate: "tool_call_update",
         toolCallId: id,
-        status: result.startsWith("Error:") || result.startsWith("Tool error:") || result.startsWith("DENIED") ? "failed" : "completed",
+        status: failed ? "failed" : "completed",
         locations: changes.map(({path}) => ({path})),
         content
     });
 
-    session.messages.push({
-        role: "tool",
-        tool_name: name,
-        content: result
-    });
+    return failed ? JSON.stringify([name, args, result]) : undefined;
 }
 
 async function runSteps(
@@ -199,6 +206,8 @@ async function runSteps(
     const maxSteps = Number(process.env.MAX_AGENT_STEPS ?? 200);
     let retries = 0;
     let repair: ToolRepair | undefined;
+    let previousFailure: string | undefined;
+    let consecutiveFailures = 0;
     for (let step = 0; step < maxSteps; step++) {
         if (session.abort?.signal.aborted) return "cancelled";
 
@@ -265,10 +274,19 @@ async function runSteps(
         const calls = assistant.tool_calls ?? [];
         if (calls.length === 0) return "end_turn";
 
+        deps.checkpoint?.(session);
         const resultLimit = Math.max(512, Math.floor(ollama.getNumCtx() / calls.length));
         for (const call of calls) {
             if (session.abort?.signal.aborted) return "cancelled";
-            await runToolStep(deps, session, client, tracker, call, resultLimit);
+            const failure = await runToolStep(deps, session, client, tracker, call, resultLimit);
+            if (session.abort?.signal.aborted) return "cancelled";
+            consecutiveFailures = failure && failure === previousFailure ? consecutiveFailures + 1 : 1;
+            previousFailure = failure;
+            if (failure && consecutiveFailures >= 3) {
+                await emitAnswer(client, session,
+                    `Stopped after three identical failures from ${call.function.name}. Check the last tool result before continuing.`);
+                return "end_turn";
+            }
         }
     }
 
@@ -284,12 +302,14 @@ export function createTurnRunner(deps: TurnDependencies) {
         session.transcript?.push({prompt: userText, answer: ""});
         session.messages.push({role: "user", content: userText});
 
+        deps.checkpoint?.(session);
         const tracker: FileChangeTracker = new Map();
         const heartbeat = startProgressHeartbeat(deps.log, client, session.id);
         try {
             return await runSteps(deps, session, client, tracker);
         } finally {
             clearInterval(heartbeat);
+            reconcileInterruptedTools(session.messages);
             await emitFileChangesSummary(deps.log, client, session, session.cwd, tracker);
         }
     };

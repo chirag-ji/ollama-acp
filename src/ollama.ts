@@ -143,18 +143,33 @@ export class OllamaClient {
         this.lastCheckedAt = new Date().toISOString();
     }
 
+    private async fetchModels(timeoutMs: number): Promise<string[]> {
+        const url = this.baseUrl;
+        try {
+            const res = await fetch(`${url}/api/tags`, {
+                headers: this.headers(), signal: AbortSignal.timeout(timeoutMs)
+            });
+            if (!res.ok) throw new Error(`Ollama /api/tags failed: ${res.status}. ${authErrorHint(res.status)}`);
+            const data = await res.json() as {models?: {name: string}[]} | {name: string}[];
+            const models = Array.isArray(data) ? data : data?.models;
+            if (!Array.isArray(models) || models.some(model => typeof model?.name !== "string")) {
+                throw new Error("Invalid Ollama model list");
+            }
+            if (url !== this.baseUrl) throw new Error("Ollama server changed during discovery");
+            this.lastModels = models.map(model => model.name);
+            this.recordSuccess();
+            return this.lastModels;
+        } catch (err) {
+            if (url === this.baseUrl) this.recordFailure(err);
+            throw err;
+        }
+    }
+
     async probe(timeoutMs = 3000): Promise<boolean> {
         try {
-            const res = await fetch(`${this.baseUrl}/api/tags`, {
-                headers: this.headers(),
-                signal: AbortSignal.timeout(timeoutMs)
-            });
-            const json = await res.json() as { models?: Array<{ name: string }> };
-            this.lastModels = (json.models ?? []).map(m => m.name);
-            this.recordSuccess();
+            await this.fetchModels(timeoutMs);
             return true;
-        } catch (err) {
-            this.recordFailure(err);
+        } catch {
             return false;
         }
     }
@@ -182,6 +197,9 @@ export class OllamaClient {
     }
 
     setBaseUrl(url: string): void {
+        if (url === this.baseUrl) return;
+        this.lastModels = [];
+        this.cachedCapabilities.clear();
         this.baseUrl = url;
     }
 
@@ -198,24 +216,29 @@ export class OllamaClient {
     }
 
     async getModelCapabilities(model?: string): Promise<ModelCapabilities> {
+        const url = this.baseUrl;
         const target = model ?? this.model;
         const cached = this.cachedCapabilities.get(target);
         if (cached) return cached;
 
         let res: Response;
         try {
-            res = await fetch(`${this.baseUrl}/api/show`, {
+            res = await fetch(`${url}/api/show`, {
                 method: "POST",
                 headers: this.headers(),
                 signal: AbortSignal.timeout(10000),
                 body: JSON.stringify({model: target})
             });
         } catch (err) {
-            this.recordFailure(err);
+            if (url === this.baseUrl) this.recordFailure(err);
             throw err;
         }
-        this.recordSuccess();
-        if (!res.ok) throw new Error(`Ollama /api/show failed: ${res.status}. ${authErrorHint(res.status)}`);
+        if (url !== this.baseUrl) throw new Error("Ollama server changed during discovery");
+        if (!res.ok) {
+            const error = new Error(`Ollama /api/show failed: ${res.status}. ${authErrorHint(res.status)}`);
+            if (res.status === 401 || res.status === 403 || res.status >= 500) this.recordFailure(error);
+            throw error;
+        }
         const json = await res.json() as {
             capabilities?: string[];
             template?: string;
@@ -228,6 +251,8 @@ export class OllamaClient {
             details: json.details,
             maxContext: extractMaxContext(json.model_info)
         };
+        if (url !== this.baseUrl) throw new Error("Ollama server changed during discovery");
+        this.recordSuccess();
         this.cachedCapabilities.set(target, result);
         return result;
     }
@@ -238,24 +263,14 @@ export class OllamaClient {
     }
 
     async listModels(): Promise<string[]> {
-        let res: Response;
         try {
-            res = await fetch(`${this.baseUrl}/api/tags`, {
-                headers: this.headers(),
-                signal: AbortSignal.timeout(10000)
-            });
+            return await this.fetchModels(10000);
         } catch (err) {
-            this.recordFailure(err);
-            log(`listModels: server unreachable, returning ${this.lastModels.length} cached model names`);
-            return this.lastModels;
+            if (err instanceof TypeError || (err instanceof Error && err.name === "TimeoutError")) {
+                return this.lastModels;
+            }
+            throw err;
         }
-        this.recordSuccess();
-        if (!res.ok) throw new Error(`Ollama /api/tags failed: ${res.status}. ${authErrorHint(res.status)}`);
-        const json = await res.json() as { models?: Array<{ name: string }> };
-        const names = (json.models ?? []).map(m => m.name);
-        this.lastModels = names;
-        log(`listModels: got ${names.length} models: ${JSON.stringify(names)}`);
-        return names;
     }
 
     private async postChat(messages: OllamaMessage[], tools: OllamaTool[], think: boolean, signal?: AbortSignal): Promise<Response> {

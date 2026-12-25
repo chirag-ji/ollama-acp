@@ -1,7 +1,7 @@
 import {randomUUID} from "node:crypto";
 import {mkdirSync, readFileSync, renameSync, rmSync, writeFileSync} from "node:fs";
 import {join} from "node:path";
-import type {Session} from "./session.js";
+import {reconcileInterruptedTools, type Session} from "./session.js";
 
 type Snapshot = Pick<Session, "cwd" | "mode" | "messages" | "lastPromptTokens" | "transcript" | "missingHistory">;
 
@@ -30,6 +30,7 @@ export class SessionStore {
             || !state.messages.every(message => ["system", "assistant", "user", "tool"].includes(message?.role))) {
             throw new Error("Invalid saved session");
         }
+        reconcileInterruptedTools(state.messages);
         return state;
     }
 
