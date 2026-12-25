@@ -118,34 +118,6 @@ Live agent settings appear in the IDE's agent configuration panel as ACP config 
 
 The context size stays in sync with the selected model in real time. On every session, model switch, or connection retry, the agent reads the model's maximum context length (`context_length` from Ollama's `/api/show`, reported in `_meta.maxContext`), hides options above that limit, and automatically clamps the active context size down to the model's max — so a small model is never asked to run an oversized context window.
 
-## SonarQube Cloud
-
-The **SonarQube Cloud** workflow scans TypeScript code on pushes to `main`, same-repository pull requests and manual runs. Fork pull requests skip the job. Without a token, the workflow posts a setup notice and skips analysis.
-
-1. [Import the GitHub repository](https://docs.sonarsource.com/sonarqube-cloud/getting-started/github) as a public project in the `chirag-ji` organization on `https://sonarcloud.io`. Confirm the project key is `chirag-ji_ollama-acp` or update `sonar-project.properties` to match the assigned key.
-2. Under **Administration → Analysis Method**, disable automatic analysis and select GitHub Actions. Store the analysis token as the GitHub Actions repository secret `SONAR_TOKEN`.
-3. Run **Actions → SonarQube Cloud → Run workflow** on `main` and check the [project dashboard](https://sonarcloud.io/project/overview?id=chirag-ji_ollama-acp).
-
-Run `npm run test:coverage` locally to build the CLI and generate `coverage/lcov.info` without uploading anything.
-
-## Automatic releases
-
-The **Publish to npm** workflow runs when you publish a stable GitHub Release. Merging into `main`, pushing a tag, saving a draft, or publishing a pre-release does not publish to npm.
-
-### One-time setup
-
-1. In [npm package settings](https://www.npmjs.com/package/ollama-acp/access), configure [trusted publishing](https://docs.npmjs.com/trusted-publishers/) for GitHub Actions. Use owner `chirag-ji`, repository `ollama-acp`, workflow filename `publish.yml`, and no environment. This uses GitHub OIDC. The workflow also supports an existing `NPM_TOKEN` secret with unattended publish permission.
-2. Keep the GitHub fork `chirag-ji/registry`. Add `ACP_REGISTRY_TOKEN` under [Actions secrets](https://github.com/chirag-ji/ollama-acp/settings/secrets/actions). Use a token that can write to the fork and open and edit pull requests on `agentclientprotocol/registry` as `chirag-ji`. A classic token with [public_repo](https://docs.github.com/en/apps/oauth-apps/building-oauth-apps/scopes-for-oauth-apps) can do this but grants broad access to public repositories. The built-in workflow token is scoped to this project.
-3. Protect the workflow and release scripts with code review. The registry credential is provided only to the registry step after npm verification.
-
-### Release behavior
-
-- After CI passes, open [New release](https://github.com/chirag-ji/ollama-acp/releases/new), target `main`, and create a tag such as `v0.1.3` above npm's current version. Leave **Set as a pre-release** unchecked and click **Publish release**.
-- The workflow uses the tag version (`v0.1.3` or `0.1.3` becomes `0.1.3`) for npm and the ACP registry. It updates version files only in the temporary checkout.
-- It builds, type-checks, runs tests, installs the packaged CLI, and publishes the tested tarball. The package records the source SHA as `releaseCommit`. Rerunning the same release checks the existing release. An older commit cannot supersede a newer release.
-- After the public npm download matches the tested tarball, the workflow updates the open Ollama Agent registry PR, preserving other manifest edits. If none is open, it creates a PR from the fork unless upstream already has that version or a newer one. Registry maintainers control merging.
-- If only registry sync fails, fix the credentials or conflict and use **Re-run failed jobs**. If npm is still processing a release, wait until it is public before retrying. To preview packaging locally, run `npm run release:preview`.
-
 ## Architecture
 
 ```text
