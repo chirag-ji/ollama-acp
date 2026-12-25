@@ -26,7 +26,7 @@ jobs:
         with:
           node-version: 24
           cache: npm
-      - run: npm ci
+      - run: npm ci --ignore-scripts
       - name: Apply the GitHub release tag to the temporary checkout
         id: release
         run: node scripts/release.mjs prepare

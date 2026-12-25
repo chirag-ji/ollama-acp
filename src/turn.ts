@@ -199,95 +199,124 @@ async function runToolStep(
     return failed ? JSON.stringify([name, args, result]) : undefined;
 }
 
+type RetryState = {retries: number; repair?: ToolRepair};
+type FailureStreak = {previousFailure?: string; consecutiveFailures: number};
+
+async function handleModelError(
+    {ollama, log, emitConfigUpdate}: TurnDependencies, session: Session, client: acp.AgentContext,
+    state: RetryState, err: unknown
+): Promise<acp.StopReason | undefined> {
+    if (session.abort?.signal.aborted) return "cancelled";
+    const msg = err instanceof Error ? err.message : String(err);
+    log("ollama.chat error", session.id, msg);
+    const failure = toolParseFailure(msg);
+    if (failure) {
+        if (state.retries >= MAX_RETRIES) {
+            await emitAnswer(client, session,
+                "Ollama could not parse the model’s tool call after retries. The task is incomplete. " +
+                "Try another tool-capable model and ask me to continue from the last successful step.");
+            return "end_turn";
+        }
+        state.retries++;
+        state.repair = {kind: failure, attempt: state.retries};
+        await emitText(client, session.id, "agent_thought_chunk",
+            `Ollama rejected a malformed tool call. Retrying this step (${state.retries}/${MAX_RETRIES}).`);
+        return undefined;
+    }
+    if (state.retries < MAX_RETRIES && /fetch failed|terminated|Incomplete Ollama stream|idle timeout|failed: 50[234]/i.test(msg)) {
+        state.retries++;
+        await emitText(client, session.id, "agent_thought_chunk", "Ollama was interrupted. Retrying the current step.");
+        return undefined;
+    }
+    const health = ollama.getHealth();
+    const errorText = health.ok
+        ? `[Ollama error] ${msg}`
+        : `[Ollama error] ${msg}\nOllama server ${health.url} is unreachable. Start Ollama, then open the agent's Connection setting and pick "Retry connection" — or just send another message; the agent will retry automatically.`;
+    await emitAnswer(client, session, errorText);
+    if (!health.ok) await emitConfigUpdate(client, session.id);
+    return "end_turn";
+}
+
+async function handleIncompleteResponse(
+    session: Session, client: acp.AgentContext, state: RetryState, assistant: OllamaResponse["message"]
+): Promise<acp.StopReason | undefined> {
+    if (state.retries < MAX_RETRIES) {
+        state.retries++;
+        if (assistant.content.trim()) session.messages.push({role: "assistant", content: assistant.content});
+        session.messages.push({
+            role: "user",
+            content: "Continue the unfinished task from the last result. Use tools as needed and provide a final answer."
+        });
+        return undefined;
+    }
+    await emitAnswer(client, session, "Ollama repeatedly returned an empty or truncated response. The task is incomplete.");
+    return "max_tokens";
+}
+
+async function runToolBatch(
+    deps: TurnDependencies, session: Session, client: acp.AgentContext, tracker: FileChangeTracker,
+    calls: OllamaToolCall[], state: FailureStreak
+): Promise<acp.StopReason | undefined> {
+    deps.checkpoint?.(session);
+    const resultLimit = Math.max(512, Math.floor(deps.ollama.getNumCtx() / calls.length));
+    for (const call of calls) {
+        if (session.abort?.signal.aborted) return "cancelled";
+        const failure = await runToolStep(deps, session, client, tracker, call, resultLimit);
+        if (session.abort?.signal.aborted) return "cancelled";
+        state.consecutiveFailures = failure && failure === state.previousFailure ? state.consecutiveFailures + 1 : 1;
+        state.previousFailure = failure;
+        if (failure && state.consecutiveFailures >= 3) {
+            await emitAnswer(client, session,
+                `Stopped after three identical failures from ${call.function.name}. Check the last tool result before continuing.`);
+            return "end_turn";
+        }
+    }
+    return undefined;
+}
+
+async function runStep(
+    deps: TurnDependencies, session: Session, client: acp.AgentContext, tracker: FileChangeTracker,
+    step: number, retry: RetryState, failures: FailureStreak
+): Promise<acp.StopReason | undefined> {
+    let response: OllamaResponse;
+    try {
+        response = await requestModelStep(deps, session, client, retry.repair);
+        retry.repair = undefined;
+    } catch (err) {
+        return handleModelError(deps, session, client, retry, err);
+    }
+    const assistant = response.message;
+    session.lastPromptTokens = response.prompt_eval_count;
+    deps.log("ollama response", session.id, "step:", step + 1,
+        "tool_calls:", assistant.tool_calls?.length ?? 0, "content:", assistant.content.slice(0, 200));
+    if (session.abort?.signal.aborted) return "cancelled";
+    if (response.done_reason === "length" || (!assistant.tool_calls?.length && !assistant.content.trim())) {
+        return handleIncompleteResponse(session, client, retry, assistant);
+    }
+    retry.retries = 0;
+    session.messages.push({
+        role: "assistant",
+        content: assistant.content,
+        ...(assistant.tool_calls?.length ? {tool_calls: assistant.tool_calls} : {})
+    });
+
+    const calls = assistant.tool_calls ?? [];
+    if (calls.length === 0) return "end_turn";
+
+    return runToolBatch(deps, session, client, tracker, calls, failures);
+}
+
 async function runSteps(
     deps: TurnDependencies, session: Session, client: acp.AgentContext, tracker: FileChangeTracker
 ): Promise<acp.StopReason> {
-    const {ollama, log, emitConfigUpdate} = deps;
     const maxSteps = Number(process.env.MAX_AGENT_STEPS ?? 200);
-    let retries = 0;
-    let repair: ToolRepair | undefined;
-    let previousFailure: string | undefined;
-    let consecutiveFailures = 0;
+    const retry: RetryState = {retries: 0};
+    const failures: FailureStreak = {consecutiveFailures: 0};
     for (let step = 0; step < maxSteps; step++) {
         if (session.abort?.signal.aborted) return "cancelled";
 
-        let response: OllamaResponse;
-        try {
-            response = await requestModelStep(deps, session, client, repair);
-            repair = undefined;
-        } catch (err) {
-            if (session.abort?.signal.aborted) return "cancelled";
-            const msg = err instanceof Error ? err.message : String(err);
-            log("ollama.chat error", session.id, msg);
-            const failure = toolParseFailure(msg);
-            if (failure) {
-                if (retries >= MAX_RETRIES) {
-                    await emitAnswer(client, session,
-                        "Ollama could not parse the model’s tool call after retries. The task is incomplete. " +
-                        "Try another tool-capable model and ask me to continue from the last successful step.");
-                    return "end_turn";
-                }
-                retries++;
-                repair = {kind: failure, attempt: retries};
-                await emitText(client, session.id, "agent_thought_chunk",
-                    `Ollama rejected a malformed tool call. Retrying this step (${retries}/${MAX_RETRIES}).`);
-                continue;
-            }
-            if (retries < MAX_RETRIES && /fetch failed|terminated|Incomplete Ollama stream|idle timeout|failed: 50[234]/i.test(msg)) {
-                retries++;
-                await emitText(client, session.id, "agent_thought_chunk", "Ollama was interrupted. Retrying the current step.");
-                continue;
-            }
-            const health = ollama.getHealth();
-            const errorText = health.ok
-                ? `[Ollama error] ${msg}`
-                : `[Ollama error] ${msg}\nOllama server ${health.url} is unreachable. Start Ollama, then open the agent's Connection setting and pick "Retry connection" — or just send another message; the agent will retry automatically.`;
-            await emitAnswer(client, session, errorText);
-            if (!health.ok) await emitConfigUpdate(client, session.id);
-            return "end_turn";
-        }
-        const assistant = response.message;
-        session.lastPromptTokens = response.prompt_eval_count;
-        log("ollama response", session.id, "step:", step + 1,
-            "tool_calls:", assistant.tool_calls?.length ?? 0, "content:", assistant.content.slice(0, 200));
-        if (session.abort?.signal.aborted) return "cancelled";
-        if (response.done_reason === "length" || (!assistant.tool_calls?.length && !assistant.content.trim())) {
-            if (retries < MAX_RETRIES) {
-                retries++;
-                if (assistant.content.trim()) session.messages.push({role: "assistant", content: assistant.content});
-                session.messages.push({
-                    role: "user",
-                    content: "Continue the unfinished task from the last result. Use tools as needed and provide a final answer."
-                });
-                continue;
-            }
-            await emitAnswer(client, session, "Ollama repeatedly returned an empty or truncated response. The task is incomplete.");
-            return "max_tokens";
-        }
-        retries = 0;
-        session.messages.push({
-            role: "assistant",
-            content: assistant.content,
-            ...(assistant.tool_calls?.length ? {tool_calls: assistant.tool_calls} : {})
-        });
-
-        const calls = assistant.tool_calls ?? [];
-        if (calls.length === 0) return "end_turn";
-
-        deps.checkpoint?.(session);
-        const resultLimit = Math.max(512, Math.floor(ollama.getNumCtx() / calls.length));
-        for (const call of calls) {
-            if (session.abort?.signal.aborted) return "cancelled";
-            const failure = await runToolStep(deps, session, client, tracker, call, resultLimit);
-            if (session.abort?.signal.aborted) return "cancelled";
-            consecutiveFailures = failure && failure === previousFailure ? consecutiveFailures + 1 : 1;
-            previousFailure = failure;
-            if (failure && consecutiveFailures >= 3) {
-                await emitAnswer(client, session,
-                    `Stopped after three identical failures from ${call.function.name}. Check the last tool result before continuing.`);
-                return "end_turn";
-            }
-        }
+        const stop = await runStep(deps, session, client, tracker, step, retry, failures);
+        if (stop) return stop;
     }
 
     await emitAnswer(client, session, `Reached the maximum of ${maxSteps} agent steps. Send another message to continue, or stop if the task is complete.`);

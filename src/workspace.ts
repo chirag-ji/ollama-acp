@@ -6,11 +6,11 @@ const SKIP_DIRS = new Set(["node_modules", ".git", ".venv", "__pycache__", "buil
 
 function globMatch(name: string, pattern: string): boolean {
     const regex = pattern
-        .replace(/[.+^${}()|[\]\\]/g, "\\$&")
-        .replace(/\*\*/g, "{{GLOBSTAR}}")
-        .replace(/\*/g, "[^/]*")
-        .replace(/\?/g, "[^/]")
-        .replace(/\{\{GLOBSTAR}}/g, ".*");
+        .replace(/[.+^${}()|[\]\\]/g, String.raw`\$&`)
+        .replaceAll("**", "{{GLOBSTAR}}")
+        .replaceAll("*", "[^/]*")
+        .replaceAll("?", "[^/]")
+        .replaceAll("{{GLOBSTAR}}", ".*");
     return new RegExp(`^${regex}$`, "i").test(name);
 }
 
@@ -54,24 +54,29 @@ export function searchFilesSync(root: string, pattern: string): string {
     return results.length ? results.join("\n") : "(no matching files)";
 }
 
+function readLines(path: string): string[] {
+    try {
+        return readFileSync(path, "utf8").split("\n");
+    } catch {
+        return [];
+    }
+}
+
+function searchRegex(query: string): RegExp {
+    try {
+        return new RegExp(query, "i");
+    } catch {
+        return new RegExp(query.replace(/[.*+?^${}()|[\]\\]/g, String.raw`\$&`), "i");
+    }
+}
+
 export function searchContentSync(root: string, query: string, filePattern?: string): string {
     const results: string[] = [];
-    let regex: RegExp;
-    try {
-        regex = new RegExp(query, "i");
-    } catch {
-        regex = new RegExp(query.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), "i");
-    }
+    const regex = searchRegex(query);
     for (const {path, entry} of walkWorkspace(root)) {
         if (!entry.isFile()) continue;
         if (filePattern && filePattern !== "*" && !globMatch(entry.name, filePattern)) continue;
-        let lines: string[];
-        try {
-            lines = readFileSync(path, "utf8").split("\n");
-        } catch {
-            continue;
-        }
-        for (const [index, line] of lines.entries()) {
+        for (const [index, line] of readLines(path).entries()) {
             if (regex.test(line)) results.push(`${path}:${index + 1}:${line}`);
             if (results.length === SEARCH_LIMIT) return results.join("\n");
         }
@@ -97,14 +102,15 @@ export function recordChange(tracker: FileChangeTracker, change: RecordedChange)
     const {path, oldText, newText} = change;
     const prior = tracker.get(path);
     const created = prior ? prior.kind === "created" : change.change === "created";
-    const originalHash = prior ? prior.originalHash :
-        typeof oldText === "string" ? fingerprint(oldText) : undefined;
+    let originalHash = prior?.originalHash;
+    if (!prior && typeof oldText === "string") originalHash = fingerprint(oldText);
     if ((created && change.change === "deleted") ||
         (originalHash && newText !== undefined && fingerprint(newText) === originalHash)) {
         tracker.delete(path);
         return;
     }
-    const kind = change.change === "deleted" ? "deleted" : created ? "created" : "modified";
+    let kind: FileChange["change"] = created ? "created" : "modified";
+    if (change.change === "deleted") kind = "deleted";
     tracker.set(path, {path, kind, originalHash});
 }
 

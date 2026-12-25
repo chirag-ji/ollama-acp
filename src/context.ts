@@ -42,12 +42,13 @@ export function compressMessages(messages: OllamaMessage[], summary: string, kee
 function renderMessagesForSummary(msgs: OllamaMessage[]): string {
     return msgs.map((m) => {
         if (m.role === "tool") {
-            return `[tool result${m.tool_name ? ` for ${m.tool_name}` : ""}]\n${m.content ?? ""}`;
+            const tool = m.tool_name ? ` for ${m.tool_name}` : "";
+            return `[tool result${tool}]\n${m.content ?? ""}`;
         }
         const content = m.content ?? "";
-        const calls = m.tool_calls?.length
-            ? `\n[tool calls] ${m.tool_calls.map(tc => `${tc.function.name}(${JSON.stringify(tc.function.arguments ?? {})})`).join("; ")}`
-            : "";
+        const descriptions = m.tool_calls?.map(tc =>
+            `${tc.function.name}(${JSON.stringify(tc.function.arguments ?? {})})`);
+        const calls = descriptions?.length ? `\n[tool calls] ${descriptions.join("; ")}` : "";
         return `[${m.role}]\n${content}${calls}`.trim();
     }).join("\n\n---\n\n");
 }

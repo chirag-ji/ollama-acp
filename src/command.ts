@@ -38,7 +38,10 @@ export async function runCommand(context: ToolContext): Promise<string> {
 
     if (session.mode === "plan") {
         // Plan mode only permits explicitly read-only commands.
-        const readOnly = /^(git\s+(status|diff|log|show|branch)|rg\b|grep\b|find\b|ls\b|pwd\b|cat\b|head\b|tail\b|sed\b|npm\s+(list|outdated)|pnpm\s+(list|outdated)|yarn\s+(list|outdated)|mvn\s+help:)/i.test(command);
+        const readOnly = /^(?:rg|grep|find|ls|pwd|cat|head|tail|sed)\b/i.test(command)
+            || /^git\s+(?:status|diff|log|show|branch)/i.test(command)
+            || /^(?:npm|pnpm|yarn)\s+(?:list|outdated)/i.test(command)
+            || /^mvn\s+help:/i.test(command);
         if (!readOnly) return "DENIED: command is not read-only in plan mode.";
     }
 
