@@ -10,6 +10,7 @@ import {homedir} from "node:os";
 import {fileURLToPath} from "node:url";
 import * as readline from "node:readline";
 import {Readable, Writable} from "node:stream";
+import {SessionStore} from "./session-store.js";
 import type {Mode, Session} from "./session.js";
 import {createTurnRunner} from "./turn.js";
 import type {ToolName} from "./tool-definitions.js";
@@ -547,7 +548,8 @@ app.onRequest("initialize", (ctx) => {
         protocolVersion: acp.PROTOCOL_VERSION,
         agentInfo: {name: PACKAGE_NAME, title: AGENT_NAME, version: AGENT_VERSION},
         agentCapabilities: {
-            loadSession: false,
+            loadSession: true,
+            sessionCapabilities: {resume: {}},
             promptCapabilities: {image: false, audio: false, embeddedContext: true}
         },
         authMethods: [{
@@ -688,30 +690,100 @@ function requireSession(sessionId: string): Session {
     return session;
 }
 
-app.onRequest("session/new", async (ctx) => {
-    const id = randomUUID();
-    log("session/new", id, "cwd:", ctx.params.cwd);
-    const models = await ollama.listModels().catch((err) => {
-        log("listModels failed:", err);
-        return [];
-    });
-    log("session/new models:", JSON.stringify(models), "current:", ollama.getModel());
+const sessionStore = new SessionStore(join(CONFIG_DIR, "sessions"));
+const historyNotice = "Reconnected without earlier chat history. Please restate any context needed from the previous chat.\n\n";
+
+function saveSession(session: Session) {
+    try {
+        sessionStore.save(session);
+    } catch (error) {
+        log("Session save failed", session.id, String(error));
+    }
+}
+
+// Android Studio can restore multiple chats at startup. Share model discovery
+// and let the IDE finish reconnecting even when Ollama is offline.
+let pendingConfig: Promise<acp.SessionConfigOption[]> | undefined;
+
+function discoverConfig() {
+    pendingConfig ??= ollama.listModels()
+        .catch(() => [])
+        .then(configOptions)
+        .finally(() => { pendingConfig = undefined; });
+    return pendingConfig;
+}
+
+async function refreshRestoredSession(session: Session, client: acp.AgentContext) {
+    try {
+        const options = await discoverConfig();
+        if (sessions.get(session.id) === session) await emitConfigUpdate(client, session.id, options);
+    } catch (error) {
+        log("Restored session config failed", session.id, String(error));
+    }
+}
+
+async function replayText(client: acp.AgentContext, sessionId: string,
+                          sessionUpdate: "user_message_chunk" | "agent_message_chunk", text: string) {
+    // Embedded files can make one saved prompt much larger than a normal chat message.
+    const chunkSize = 8192;
+    for (let start = 0; start < text.length;) {
+        let end = Math.min(start + chunkSize, text.length);
+        if (end < text.length && /[\uD800-\uDBFF]/.test(text[end - 1])) end--;
+        await client.notify(acp.methods.client.session.update, {
+            sessionId, update: {sessionUpdate, content: {type: "text", text: text.slice(start, end)}}
+        });
+        start = end;
+        if (start < text.length) await new Promise<void>(resolve => setImmediate(resolve));
+    }
+}
+
+async function openSession(client: acp.AgentContext, cwd: string, id: string, action: "new" | "load" | "resume") {
+    const active = sessions.get(id);
+    if (active?.abort) throw acp.RequestError.invalidParams(undefined, "Session has an active prompt");
+    let saved: ReturnType<SessionStore["read"]>;
+    try {
+        saved = active ?? (action === "new" ? undefined : sessionStore.read(id));
+    } catch (error) {
+        log("Session read failed", String(error));
+        throw acp.RequestError.invalidParams(undefined, "Cannot read saved session");
+    }
+    if (saved && saved.cwd !== cwd) {
+        throw acp.RequestError.invalidParams(undefined, "Session belongs to a different workspace");
+    }
     const session: Session = {
-        id,
-        cwd: ctx.params.cwd,
-        mode: "agent",
-        messages: [],
-        permissionMode: {edit: "prompt", execute: "prompt"},
-        fileCapabilities,
-        client: ctx.client
+        id, cwd, client, fileCapabilities,
+        mode: saved?.mode ?? "agent",
+        messages: saved?.messages ?? [],
+        transcript: saved?.transcript ?? [],
+        lastPromptTokens: saved?.lastPromptTokens,
+        missingHistory: saved?.missingHistory ?? (!saved && action !== "new"),
+        permissionMode: {edit: "prompt", execute: "prompt"}
     };
+    log("session/" + action, id, "client:", clientName, "history available:", !session.missingHistory);
+    if (action === "load") {
+        for (const {prompt, answer} of session.transcript ?? []) {
+            await replayText(client, id, "user_message_chunk", prompt);
+            await replayText(client, id, "agent_message_chunk", answer);
+        }
+    }
     sessions.set(id, session);
-    return {
-        sessionId: id,
-        modes: modeState(session.mode),
-        configOptions: await configOptions(models)
-    };
+    if (!saved) saveSession(session);
+    const modes = modeState(session.mode);
+    if (action === "new") return {modes, configOptions: await discoverConfig()};
+    setImmediate(() => void refreshRestoredSession(session, client));
+    return {modes};
+}
+
+app.onRequest("session/new", async ({client, params}) => {
+    const sessionId = randomUUID();
+    return {sessionId, ...await openSession(client, params.cwd, sessionId, "new")};
 });
+
+app.onRequest("session/load", ({client, params}) =>
+    openSession(client, params.cwd, params.sessionId, "load"));
+
+app.onRequest("session/resume", ({client, params}) =>
+    openSession(client, params.cwd, params.sessionId, "resume"));
 
 app.onRequest("session/set_config_option", async (ctx) => {
     requireSession(ctx.params.sessionId);
@@ -772,6 +844,7 @@ app.onRequest("session/set_mode", (ctx) => {
     const next = ctx.params.modeId as Mode;
     if (next !== "agent" && next !== "plan") throw acp.RequestError.invalidParams(undefined, "Unknown mode");
     session.mode = next;
+    saveSession(session);
     return {};
 });
 
@@ -783,6 +856,12 @@ app.onRequest("session/prompt", async (ctx) => {
         const text = textFromPrompt(ctx.params.prompt);
         if (!text.trim()) throw acp.RequestError.invalidParams(undefined, "Empty prompt");
         log("session/prompt", session.id, "mode:", session.mode, "text:", text.slice(0, 200));
+        if (session.missingHistory) {
+            await ctx.client.notify(acp.methods.client.session.update, {
+                sessionId: session.id, update: {sessionUpdate: "agent_message_chunk", content: {type: "text", text: historyNotice}}
+            });
+            session.missingHistory = false;
+        }
         const stopReason = await runAgentTurn(session, ctx.client, text);
         log("session/prompt done", session.id, "stopReason:", stopReason);
         return {stopReason};
@@ -791,6 +870,7 @@ app.onRequest("session/prompt", async (ctx) => {
         throw err;
     } finally {
         session.abort = undefined;
+        saveSession(session);
     }
 });
 

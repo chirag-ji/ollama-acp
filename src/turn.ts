@@ -50,10 +50,16 @@ function emitText(
     return emitUpdate(client, sessionId, {sessionUpdate, content: {type: "text", text}});
 }
 
+async function emitAnswer(client: acp.AgentContext, session: Session, text: string) {
+    const turn = session.transcript?.at(-1);
+    if (turn) turn.answer += text;
+    await emitText(client, session.id, "agent_message_chunk", text);
+}
+
 async function emitFileChangesSummary(
     log: Logger,
     client: acp.AgentContext,
-    sessionId: string,
+    session: Session,
     workspace: string,
     tracker: FileChangeTracker
 ): Promise<void> {
@@ -68,10 +74,10 @@ async function emitFileChangesSummary(
     const more = changes.length > maxShown ? `\n… and ${changes.length - maxShown} more` : "";
     const text = `\n\n**File changes**\n\n${lines.join("\n")}${more}`;
     try {
-        await emitText(client, sessionId, "agent_message_chunk", text);
-        log("file_changes_summary", sessionId, `${changes.length} changed files`);
+        await emitAnswer(client, session, text);
+        log("file_changes_summary", session.id, `${changes.length} changed files`);
     } catch (err) {
-        log("file_changes_summary failed:", sessionId, err);
+        log("file_changes_summary failed:", session.id, err);
     }
 }
 
@@ -124,7 +130,7 @@ async function requestModelStep(
             await emitText(client, session.id, "agent_thought_chunk", message.thinking);
         }
         if (message?.content) {
-            await emitText(client, session.id, "agent_message_chunk", message.content);
+            await emitAnswer(client, session, message.content);
         }
     }, signal);
 }
@@ -207,7 +213,7 @@ async function runSteps(
             const failure = toolParseFailure(msg);
             if (failure) {
                 if (retries >= MAX_RETRIES) {
-                    await emitText(client, session.id, "agent_message_chunk",
+                    await emitAnswer(client, session,
                         "Ollama could not parse the model’s tool call after retries. The task is incomplete. " +
                         "Try another tool-capable model and ask me to continue from the last successful step.");
                     return "end_turn";
@@ -227,7 +233,7 @@ async function runSteps(
             const errorText = health.ok
                 ? `[Ollama error] ${msg}`
                 : `[Ollama error] ${msg}\nOllama server ${health.url} is unreachable. Start Ollama, then open the agent's Connection setting and pick "Retry connection" — or just send another message; the agent will retry automatically.`;
-            await emitText(client, session.id, "agent_message_chunk", errorText);
+            await emitAnswer(client, session, errorText);
             if (!health.ok) await emitConfigUpdate(client, session.id);
             return "end_turn";
         }
@@ -246,7 +252,7 @@ async function runSteps(
                 });
                 continue;
             }
-            await emitText(client, session.id, "agent_message_chunk", "Ollama repeatedly returned an empty or truncated response. The task is incomplete.");
+            await emitAnswer(client, session, "Ollama repeatedly returned an empty or truncated response. The task is incomplete.");
             return "max_tokens";
         }
         retries = 0;
@@ -266,7 +272,7 @@ async function runSteps(
         }
     }
 
-    await emitText(client, session.id, "agent_message_chunk", `Reached the maximum of ${maxSteps} agent steps. Send another message to continue, or stop if the task is complete.`);
+    await emitAnswer(client, session, `Reached the maximum of ${maxSteps} agent steps. Send another message to continue, or stop if the task is complete.`);
     return "max_turn_requests";
 }
 
@@ -274,7 +280,8 @@ export function createTurnRunner(deps: TurnDependencies) {
     return async function runAgentTurn(
         session: Session, client: acp.AgentContext, userText: string
     ): Promise<acp.StopReason> {
-        if (!session.messages.length) session.messages.push({role: "system", content: systemPrompt(session)});
+        session.messages[0] = {role: "system", content: systemPrompt(session)};
+        session.transcript?.push({prompt: userText, answer: ""});
         session.messages.push({role: "user", content: userText});
 
         const tracker: FileChangeTracker = new Map();
@@ -283,7 +290,7 @@ export function createTurnRunner(deps: TurnDependencies) {
             return await runSteps(deps, session, client, tracker);
         } finally {
             clearInterval(heartbeat);
-            await emitFileChangesSummary(deps.log, client, session.id, session.cwd, tracker);
+            await emitFileChangesSummary(deps.log, client, session, session.cwd, tracker);
         }
     };
 }

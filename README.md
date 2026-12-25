@@ -12,7 +12,7 @@ It is deliberately **not chat-only**. The agent loop can:
 - keep the IDE's thinking shimmer above the input visible while the agent works (progress heartbeat, tunable via `OLLAMA_PROGRESS_HEARTBEAT_MS`)
 - expose **Agent** and **Plan** session modes
 - use a local Ollama model with function/tool calling
-- keep multi-turn session history in-process
+- resume saved conversations after an agent or IDE restart
 - keep context sized to the selected model: options are labeled by size and auto-clamped to the model's max context
 
 ## Requirements
@@ -92,6 +92,12 @@ OLLAMA_API_KEY=
 The API key, when set, is sent as a `Bearer` token on every request. It can also be stored via the terminal setup (`--setup`) in `~/.ollama-acp/state.json` instead of an environment variable.
 
 The exact UI location for adding a custom ACP agent can vary by JetBrains release. ACP is the integration layer; this process is the agent, while IntelliJ remains the client that owns files, terminals, permissions, and presentation.
+
+### Reopening a chat
+
+The agent saves each session locally in `~/.ollama-acp/sessions/` after each turn and mode change. Reopen the chat in the same workspace. ACP `session/load` replays the conversation text, while `session/resume` restores context for clients that already display the chat. Both restore Agent or Plan mode and ask again for tool approvals.
+
+Session files contain plaintext prompts, replies, and model context, which can include file contents and tool results. To clear a session, stop the agent and delete its JSON file. Earlier versions kept conversations in memory. If a saved chat has no local history, the agent can reconnect but will need you to restate the task.
 
 ## Modes
 
@@ -185,14 +191,13 @@ To add a tool, define its schema in `tool-definitions.ts`, implement a handler t
 
 The current project is a strong ACP baseline, not a reimplementation of every JetBrains-native feature. The next high-value additions are:
 
-1. session persistence/load/resume
-2. ACP config options for approval policy and auto-run
-3. structured plans (`plan` session updates)
-4. richer file diffs in `tool_call_update`
-5. parallel tool calls
-6. IntelliJ diagnostics/test/build result ingestion
-7. optional MCP server forwarding from `session/new`
-8. image/vision prompt support for vision-capable Ollama models
-9. background tasks/subagents where supported by the ACP client
+1. ACP config options for approval policy and auto-run
+2. structured plans (`plan` session updates)
+3. richer file diffs in `tool_call_update`
+4. parallel tool calls
+5. IntelliJ diagnostics/test/build result ingestion
+6. optional MCP server forwarding from `session/new`
+7. image/vision prompt support for vision-capable Ollama models
+8. background tasks/subagents where supported by the ACP client
 
 These are additions to the agent; they do not require turning it into an IntelliJ plugin. ACP is specifically intended to let an IDE connect to a coding agent without a bespoke IDE-agent integration.
