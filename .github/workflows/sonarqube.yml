@@ -21,13 +21,13 @@ jobs:
         if: env.HAS_SONAR_TOKEN != 'true'
         run: echo "::notice::SonarQube scan skipped. Import the project in SonarQube Cloud and configure SONAR_TOKEN."
 
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
         if: env.HAS_SONAR_TOKEN == 'true'
         with:
           fetch-depth: 0
           persist-credentials: false
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v6
         if: env.HAS_SONAR_TOKEN == 'true'
         with:
           node-version: 22
